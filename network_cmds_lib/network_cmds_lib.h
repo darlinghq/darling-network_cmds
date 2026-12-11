@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2012-2014 Apple Inc. All rights reserved.
+ * Copyright (c) 2022 Apple Inc. All rights reserved.
  *
  * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
  *
@@ -26,28 +26,29 @@
  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
  */
 
-//
-//  Created by Anumita Biswas on 10/30/12.
-//
+#ifndef network_cmds_lib_h
+#define network_cmds_lib_h
 
-#ifndef mptcp_client_conn_lib_h
-#define mptcp_client_conn_lib_h
+/*
+ * @function   clean_non_printable
+ * @discussion Modifies a string to replace the non-printable ASCII characters
+ *             with '?'
+ * @param str  The string to be cleaned up
+ * @param len  The length of the string
+ * @result     Returns 'str'
+ */
+extern char *clean_non_printable(char *str, size_t len);
 
-typedef struct conninfo {
-	__uint32_t			ci_flags;			/* see flags in sys/socket.h (CIF_CONNECTING, etc...) */
-	__uint32_t			ci_ifindex;			/* outbound interface */
-	struct sockaddr		*ci_src;			/* source address */
-	struct sockaddr		*ci_dst;			/* destination address */
-	int					ci_error;			/* saved error */
-	__uint32_t			ci_aux_type;		/* auxiliary data type */
-	void				*ci_aux_data;		/* auxiliary data */
-} conninfo_t;
+/*
+ * @function   dump_hex
+ * @discussion Dump hex bytes to stdout
+ * @param ptr  The buffer to dump
+ * @param len  The length of the string
+ */
+extern void dump_hex(const unsigned char *ptr, size_t len);
 
-extern int copyassocids(int, sae_associd_t **, uint32_t *);
-extern void freeassocids(sae_associd_t *);
-extern int copyconnids(int, sae_associd_t, sae_connid_t **, uint32_t *);
-extern void freeconnids(sae_connid_t *);
-extern int copyconninfo(int, sae_connid_t, conninfo_t **);
-extern void freeconninfo(conninfo_t *);
+extern uint16_t in_cksum(uint16_t *addr, uint16_t len);
 
-#endif
+extern void proc_name(pid_t pid, char *buf, size_t buf_len);
+
+#endif /* network_cmds_lib_h */

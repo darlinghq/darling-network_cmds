@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2009-2019 Apple Inc. All rights reserved.
+ * Copyright (c) 2009-2025 Apple Inc. All rights reserved.
  *
  * @APPLE_OSREFERENCE_LICENSE_HEADER_START@
  *
@@ -101,7 +101,9 @@ __unused static const char copyright[] =
 #include <strings.h>
 #include <unistd.h>
 #include <sysexits.h>
-#include <syslog.h>
+
+#include <stdbool.h>
+#include <regex.h>
 
 #include "ifconfig.h"
 
@@ -135,18 +137,19 @@ int	verbose = 0;
 int	showrtref = 0;
 #endif /* (TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR) */
 int	printkeys = 0;		/* Print keying material for interfaces. */
+bool is_regex = false;
 
-static	int ifconfig(int argc, char *const *argv, int iscreate,
+static int ifconfig(int argc, char *const *argv, int iscreate,
 		const struct afswtch *afp);
-static	void status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
+static void status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 		struct ifaddrs *ifa);
 static char *bytes_to_str(unsigned long long bytes);
 static char *bps_to_str(unsigned long long rate);
 static char *ns_to_str(unsigned long long nsec);
-static	void tunnel_status(int s);
+static void tunnel_status(int s);
 static void clat46_addr(int s, char *name);
 static void nat64_status(int s, char *name);
-static	void usage(void);
+static void usage(void);
 static char *sched2str(unsigned int s);
 static char *tl2str(unsigned int s);
 static char *ift2str(unsigned int t, unsigned int f, unsigned int sf);
@@ -156,6 +159,12 @@ static struct afswtch *af_getbyname(const char *name);
 static struct afswtch *af_getbyfamily(int af);
 static void af_other_status(int);
 
+/* Formatter Strings */
+char	*f_inet, *f_inet6, *f_ether, *f_addr;
+
+static void freeformat(void);
+static void setformat(char *input);
+
 static struct option *opts = NULL;
 
 void
@@ -164,7 +173,6 @@ opt_register(struct option *p)
 	p->next = opts;
 	opts = p;
 }
-
 static void
 usage(void)
 {
@@ -184,9 +192,48 @@ usage(void)
 	"       ifconfig interface create\n"
 	"       ifconfig -a %s[-d] [-m] [-u] [-v] [address_family]\n"
 	"       ifconfig -l [-d] [-u] [address_family]\n"
-	"       ifconfig %s[-d] [-m] [-u] [-v]\n",
-		options, options, options);
+	"       ifconfig %s[-d] [-m] [-u] [-v]\n"
+	"       ifconfig -X pattern %s[-a] [-d] [-d] [-m] [-u] [-v] [address_family]\n",
+		options, options, options, options);
 	exit(1);
+}
+
+static void
+print_command_args(const char *name, int argc, char *argv[], const struct afswtch *afp)
+{
+	const size_t max_size = LINE_MAX;
+	static char line[max_size];
+	size_t len = 0;
+	int retval;
+	int i;
+	size_t remaining_size = max_size;
+
+	retval = snprintf(line + len, remaining_size, "ifconfig %s", name);
+	if (retval >= remaining_size) {
+		goto done;
+	}
+	len += retval;
+	remaining_size -= len;
+
+	if (afp != NULL) {
+		retval = snprintf(line + len, remaining_size, " %s", afp->af_name);
+		if (retval >= remaining_size) {
+			goto done;
+		}
+		len += retval;
+		remaining_size -= len;
+	}
+
+	for (i = 0; i < argc && len < max_size; i++) {
+		retval = snprintf(line + len, remaining_size, " %s", argv[i]);
+		if (retval >= remaining_size) {
+			break;
+		}
+		len += retval;
+		remaining_size -= len;
+	}
+done:
+	printf("%s\n", line);
 }
 
 int
@@ -199,22 +246,30 @@ main(int argc, char *argv[])
 	struct ifreq paifr;
 	const struct sockaddr_dl *sdl;
 	char options[1024], *cp;
-	const char *ifname;
+	const char *ifname = NULL;
 	struct option *p;
 	size_t iflen;
+	regex_t if_reg = {};
 
 	all = downonly = uponly = namesonly = noload = 0;
 
 	/* Parse leading line options */
-#ifndef __APPLE__
-	strlcpy(options, "adklmnuv", sizeof(options));
-#else
-	strlcpy(options, "abdlmruv", sizeof(options));
-#endif
+	strlcpy(options, "X:abdf:lmruv", sizeof(options));
 	for (p = opts; p != NULL; p = p->next)
 		strlcat(options, p->opt, sizeof(options));
-	while ((c = getopt(argc, argv, options)) != -1) {
+
+	/*
+	 * There is no valid option after -X, only command name that may
+	 * start with '-'
+	 */
+	while ((c = getopt(argc, argv, options)) != -1 && is_regex == false) {
 		switch (c) {
+#ifdef __APPLE__
+		case 'X':
+			is_regex = true;
+			ifname = optarg;
+			break;
+#endif /* __APPLE__ */
 		case 'a':	/* scan all interfaces */
 			all++;
 			break;
@@ -223,6 +278,11 @@ main(int argc, char *argv[])
 			break;				
 		case 'd':	/* restrict scan to "down" interfaces */
 			downonly++;
+			break;
+		case 'f':
+			if (optarg == NULL)
+				usage();
+			setformat(optarg);
 			break;
 #ifndef __APPLE__
 		case 'k':
@@ -276,12 +336,17 @@ main(int argc, char *argv[])
 	if (!namesonly && argc < 1)
 		all = 1;
 
+	if (is_regex) {
+		if (regcomp(&if_reg, ifname, REG_EXTENDED | REG_NOSUB) != 0) {
+			errx(1, "bad interface pattern '%s'", ifname);
+		}
+	}
+
 	/* -a and -l allow an address family arg to limit the output */
 	if (all || namesonly) {
 		if (argc > 1)
 			usage();
 
-		ifname = NULL;
 		if (argc == 1) {
 			afp = af_getbyname(*argv);
 			if (afp == NULL)
@@ -290,7 +355,7 @@ main(int argc, char *argv[])
 				argc--, argv++;
 			/* leave with afp non-zero */
 		}
-	} else {
+	} else if (!is_regex) {
 		/* not listing, need an argument */
 		if (argc < 1)
 			usage();
@@ -298,10 +363,6 @@ main(int argc, char *argv[])
 		ifname = *argv;
 		argc--, argv++;
 
-#ifdef notdef
-		/* check and maybe load support for this interface */
-		ifmaybeload(ifname);
-#endif
 		ifindex = if_nametoindex(ifname);
 		if (ifindex == 0) {
 			/*
@@ -310,11 +371,11 @@ main(int argc, char *argv[])
 			 * to find the interface.
 			 */
 			if (argc > 0 && (strcmp(argv[0], "create") == 0 ||
-			    strcmp(argv[0], "plumb") == 0)) {
+							 strcmp(argv[0], "plumb") == 0)) {
 				iflen = strlcpy(name, ifname, sizeof(name));
 				if (iflen >= sizeof(name))
 					errx(1, "%s: cloning name too long",
-					    ifname);
+						 ifname);
 				ifconfig(argc, argv, 1, NULL);
 				exit(0);
 			}
@@ -341,8 +402,14 @@ main(int argc, char *argv[])
 			    ifa->ifa_addr->sa_len);
 		}
 
-		if (ifname != NULL && strcmp(ifname, ifa->ifa_name) != 0)
-			continue;
+		if (is_regex) {
+			if (regexec(&if_reg, ifa->ifa_name, 0, NULL, 0) != 0) {
+				continue;
+			}
+		} else {
+			if (ifname != NULL && strcmp(ifname, ifa->ifa_name) != 0)
+				continue;
+		}
 		if (ifa->ifa_addr->sa_family == AF_LINK)
 			sdl = (const struct sockaddr_dl *) ifa->ifa_addr;
 		else
@@ -371,15 +438,25 @@ main(int argc, char *argv[])
 			fputs(name, stdout);
 			continue;
 		}
-
-		if (argc > 0)
+		/*
+		 * Print each command except when listing all or by address family
+		 */
+		if (is_regex && argc > 0) {
+			print_command_args(name, argc, argv, afp);
+		}
+		if (argc > 0) {
 			ifconfig(argc, argv, 0, afp);
-		else
+		} else {
 			status(afp, sdl, ifa);
+		}
 	}
 	if (namesonly)
 		printf("\n");
 	freeifaddrs(ifap);
+	if (is_regex) {
+		regfree(&if_reg);
+	}
+	freeformat();
 
 	exit(0);
 }
@@ -416,6 +493,17 @@ af_getbyfamily(int af)
 }
 
 static void
+call_af_other_status(const struct afswtch *afp, int s)
+{
+	if (afp->af_clone_name != NULL &&
+	    strncmp(name, afp->af_clone_name, afp->af_clone_name_length) != 0) {
+		/* clone specific status */
+		return;
+	}
+	(*afp->af_other_status)(s);
+}
+
+static void
 af_other_status(int s)
 {
 	struct afswtch *afp;
@@ -427,7 +515,7 @@ af_other_status(int s)
 			continue;
 		if (afp->af_af != AF_UNSPEC && isset(afmask, afp->af_af))
 			continue;
-		afp->af_other_status(s);
+		call_af_other_status(afp, s);
 		setbit(afmask, afp->af_af);
 	}
 }
@@ -792,8 +880,13 @@ setifcap(const char *vname, int value, int s, const struct afswtch *afp)
 	if (value < 0) {
 		value = -value;
 		flags &= ~value;
-	} else
+	} else {
 		flags |= value;
+	}
+	/* SIOCGIFCAP returns the supported capabilities in ifr_reqcap */
+	if ((value & ifr.ifr_reqcap) != value) {
+		errx(1, "%s does not support %s", ifr.ifr_name, vname);
+	}
 	flags &= ifr.ifr_reqcap;
 	ifr.ifr_reqcap = flags;
 	if (ioctl(s, SIOCSIFCAP, (caddr_t)&ifr) < 0)
@@ -935,131 +1028,195 @@ settbr(const char *val, int dummy __unused, int s, const struct afswtch *afp)
 	}
 }
 
-static int
-get_int64(uint64_t *i, char const *s)
+static bool
+get_longlong(long long *value, char const *s)
 {
+    long long result;
 	char *cp;
-	*i = strtol(s, &cp, 10);
-	if (cp == s || errno != 0) {
-		return (-1);
-	}
-	return (0);
+	result = strtoll(s, &cp, 10);
+    if (cp == s) {
+        return false; // no digits at all
+    }
+    if (result == 0) {
+        if (errno == EINVAL) {
+            return false;
+        }
+    } else if (result == LLONG_MIN || result == LLONG_MAX) {
+        if (errno == ERANGE) {
+            fprintf(stderr, "The value provided was out of range\n");
+            return false;
+        }
+    }
+
+    *value = result;
+	return true;
 }
 
-static int
-get_int32(uint32_t *i, char const *s)
+static bool
+get_uint32(uint32_t *value, char const *s)
 {
-	char *cp;
-	*i = strtol(s, &cp, 10);
-	if (cp == s || errno != 0) {
-		return (-1);
-	}
-	return (0);
+    long long result;
+    if (!get_longlong(&result, s)) {
+        return false;
+    }
+
+    if (result > UINT32_MAX) {
+        fprintf(stderr, "The value provided was out of range\n");
+    }
+
+    *value = (uint32_t)result;
+    return true;
 }
 
-static int
+static bool
+get_uint64(uint64_t *value, char const *s)
+{
+    long long result;
+    if (!get_longlong(&result, s)) {
+        return false;
+    }
+
+    if (result > UINT64_MAX) {
+        fprintf(stderr, "The value provided was out of range\n");
+    }
+
+    *value = (uint64_t)result;
+    return true;
+}
+
+static bool
 get_percent(double *d, const char *s)
 {
 	char *cp;
 	*d = strtod(s, &cp) / (double)100;
 	if (*d == HUGE_VALF || *d == HUGE_VALL) {
-		return (-1);
+		return false;
 	}
 	if (*d == 0.0 || (*cp != '\0' && strcmp(cp, "%") != 0)) {
-		return (-1);
+		return false;
 	}
-	return (0);
+	return true;
 }
 
-static int
+static bool
 get_percent_fixed_point(uint32_t *i, const char *s)
 {
 	double p;
 
-	if (get_percent(&p, s) != 0){
-		return (-1);
+	if (!get_percent(&p, s)){
+		return false;
 	}
 
 	*i = p * IF_NETEM_PARAMS_PSCALE;
-	return (0);
+	return true;
 }
 
 static int
 netem_parse_args(struct if_netem_params *p, int argc, char *const *argv)
 {
 	int argc_saved = argc;
-	uint64_t bandwitdh = 0;
+	uint64_t bandwitdh = UINT64_MAX;
 	uint32_t latency = 0, jitter = 0;
 	uint32_t corruption = 0;
 	uint32_t duplication = 0;
 	uint32_t loss_p_gr_gl = 0, loss_p_gr_bl = 0, loss_p_bl_br = 0,
 	    loss_p_bl_gr = 0, loss_p_br_bl = 0;
+	uint32_t loss_recovery_ms = 0;
 	uint32_t reordering = 0;
+	uint32_t reordering_ms = 0;
+	uint32_t output_ival_ms = 0;
 
 	bzero(p, sizeof (*p));
+	p->ifnetem_model = IF_NETEM_MODEL_NLC; /* default NLC model */
 
 	/* take out "input"/"output" */
 	argc--, argv++;
 
 	for ( ; argc > 0; ) {
-		if (strcmp(*argv, "bandwidth") == 0) {
+		if (strcmp(*argv, "model") == 0) {
 			argc--, argv++;
-			if (argc <= 0 || get_int64(&bandwitdh, *argv) != 0) {
-				err(1, "Invalid value '%s'", *argv);
+			if (strcmp(*argv, "nlc") == 0) {
+				p->ifnetem_model = IF_NETEM_MODEL_NLC;
+			} else if (strcmp(*argv, "iod") == 0) {
+				p->ifnetem_model = IF_NETEM_MODEL_IOD;
+			} else if (strcmp(*argv, "fpd") == 0) {
+				p->ifnetem_model = IF_NETEM_MODEL_FPD;
+			} else {
+				err(1, "Invalid model '%s'", *argv);
+			}
+			argc--, argv++;
+		} else if (strcmp(*argv, "bandwidth") == 0) {
+			argc--, argv++;
+			if (argc <= 0 || !get_uint64(&bandwitdh, *argv)) {
+				err(1, "Invalid value '%s' for bandwidth", *argv);
 			}
 			argc--, argv++;
 		} else if (strcmp(*argv, "corruption") == 0) {
 			argc--, argv++;
-			if (argc <= 0 ||
-			    get_percent_fixed_point(&corruption, *argv) != 0) {
-				err(1, "Invalid value '%s'", *argv);
+			if (argc <= 0 || !get_percent_fixed_point(&corruption, *argv)) {
+				err(1, "Invalid value '%s' for corruption", *argv);
 			}
 			argc--, argv++;
 		} else if (strcmp(*argv, "delay") == 0) {
 			argc--, argv++;
-			if (argc <= 0 || get_int32(&latency, *argv) != 0) {
-				err(1, "Invalid value '%s'", *argv);
+			if (argc <= 0 || !get_uint32(&latency, *argv)) {
+				err(1, "Invalid value '%s' for delay", *argv);
 			}
 			argc--, argv++;
-			if (argc > 0 && get_int32(&jitter, *argv) == 0) {
+			if (argc > 0 && get_uint32(&jitter, *argv)) {
 				argc--, argv++;
 			}
 		} else if (strcmp(*argv, "duplication") == 0) {
 			argc--, argv++;
-			if (argc <= 0 ||
-			    get_percent_fixed_point(&duplication, *argv) != 0) {
-				err(1, "Invalid value '%s'", *argv);
+			if (argc <= 0 || !get_percent_fixed_point(&duplication, *argv)) {
+				err(1, "Invalid value '%s' for duplication", *argv);
 				return (-1);
 			}
 			argc--, argv++;
 		} else if (strcmp(*argv, "loss") == 0) {
 			argc--, argv++;
-			if (argc <= 0 || get_percent_fixed_point(&loss_p_gr_gl, *argv) != 0) {
-				err(1, "Invalid value '%s'", *argv);
+			if (argc <= 0 || !get_percent_fixed_point(&loss_p_gr_gl, *argv)) {
+				err(1, "Invalid value '%s' for loss", *argv);
 			}
 			/* we may have all 5 probs, use naive model if not */
 			argc--, argv++;
-			if (argc <= 0 || get_percent_fixed_point(&loss_p_gr_bl, *argv) != 0) {
+			if (argc <= 0 || !get_percent_fixed_point(&loss_p_gr_bl, *argv)) {
 				continue;
 			}
 			/* if more than p_gr_gl, then should have all probs */
 			argc--, argv++;
-			if (argc <= 0 || get_percent_fixed_point(&loss_p_bl_br, *argv) != 0) {
+			if (argc <= 0 || !get_percent_fixed_point(&loss_p_bl_br, *argv)) {
 				err(1, "Invalid value '%s' for p_bl_br", *argv);
 			}
 			argc--, argv++;
-			if (argc <= 0 || get_percent_fixed_point(&loss_p_bl_gr, *argv) != 0) {
+			if (argc <= 0 || !get_percent_fixed_point(&loss_p_bl_gr, *argv)) {
 				err(1, "Invalid value '%s' for p_bl_gr", *argv);
 			}
 			argc--, argv++;
-			if (argc <= 0 || get_percent_fixed_point(&loss_p_br_bl, *argv) != 0) {
+			if (argc <= 0 || !get_percent_fixed_point(&loss_p_br_bl, *argv)) {
 				err(1, "Invalid value '%s' for p_br_bl", *argv);
+			}
+			argc--, argv++;
+		} else if (strcmp(*argv, "recovery") == 0) {
+			argc--, argv++;
+			if (argc <= 0 || !get_uint32(&loss_recovery_ms, *argv)) {
+				err(1, "Invalid value '%s' for recovery", *argv);
 			}
 			argc--, argv++;
 		} else if (strcmp(*argv, "reordering") == 0) {
 			argc--, argv++;
-			if (argc <= 0 || get_percent_fixed_point(&reordering, *argv) != 0) {
-				err(1, "Invalid value '%s'", *argv);
+			if (argc <= 0 || !get_percent_fixed_point(&reordering, *argv)) {
+				err(1, "Invalid value '%s' for reordering", *argv);
+			}
+			argc--, argv++;
+			/* optional: reordering delay in ms */
+			if (argc > 0 && get_uint32(&reordering_ms, *argv)) {
+				argc--, argv++;
+			}
+		} else if (strcmp(*argv, "ival") == 0) {
+			argc--, argv++;
+			if (argc <= 0 || !get_uint32(&output_ival_ms, *argv)) {
+				err(1, "Invalid value '%s' for ival", *argv);
 			}
 			argc--, argv++;
 		} else {
@@ -1111,6 +1268,10 @@ netem_parse_args(struct if_netem_params *p, int argc, char *const *argv)
 	        err(1, "reordering percentage > 100%%");
 	}
 
+	if (reordering_ms > 1000) {
+		err(1, "reordering delay %dms too big (> 1 sec)", reordering_ms);
+	}
+
 	p->ifnetem_bandwidth_bps = bandwitdh;
 	p->ifnetem_latency_ms = latency;
 	p->ifnetem_jitter_ms = jitter;
@@ -1121,12 +1282,34 @@ netem_parse_args(struct if_netem_params *p, int argc, char *const *argv)
 	p->ifnetem_loss_p_bl_br = loss_p_bl_br;
 	p->ifnetem_loss_p_bl_gr = loss_p_bl_gr;
 	p->ifnetem_loss_p_br_bl = loss_p_br_bl;
+	p->ifnetem_loss_recovery_ms = loss_recovery_ms;
 	p->ifnetem_reordering_p = reordering;
+	p->ifnetem_reordering_ms = reordering_ms;
+	p->ifnetem_output_ival_ms = output_ival_ms;
 
 	return (argc_saved - argc);
 }
 
-void
+static char *
+netem_model_str(if_netem_model_t model)
+{
+	switch (model) {
+		case IF_NETEM_MODEL_NLC:
+			return ("Network link conditioner");
+			break;
+		case IF_NETEM_MODEL_IOD:
+			return ("In-order delivery");
+			break;
+		case IF_NETEM_MODEL_FPD:
+			return ("Fast packet delivery");
+			break;
+		default:
+			return ("unknown");
+			break;
+	}
+}
+
+static void
 print_netem_params(struct if_netem_params *p, const char *desc)
 {
 	struct if_netem_params zero_params;
@@ -1138,11 +1321,31 @@ print_netem_params(struct if_netem_params *p, const char *desc)
 	} else {
 		printf(
 		    "%s NetEm Parameters\n"
-		    "\tbandwidth rate                 %llubps\n"
+		    "\tmodel                          %s\n",
+		    desc, netem_model_str(p->ifnetem_model));
+
+		if (p->ifnetem_bandwidth_bps == UINT64_MAX) {
+			printf("\tbandwidth rate                 unlimited\n");
+		} else if (p->ifnetem_bandwidth_bps == 0) {
+			printf("\tbandwidth rate                 0, blocking all\n");
+		} else {
+			printf("\tbandwidth rate                 %llubps\n",
+			    p->ifnetem_bandwidth_bps);
+		}
+
+		printf(
 		    "\tdelay latency                  %dms\n"
-		    "\t      jitter                   %dms\n",
-		    desc, p->ifnetem_bandwidth_bps,
-		    p->ifnetem_latency_ms, p->ifnetem_jitter_ms);
+		    "\t      jitter                   %dms\n"
+		    "\tcorruption                     %.3f%%\n"
+		    "\treordering                     %.3f%% %dms\n\n"
+		    "\trecovery                       %dms\n",
+		    p->ifnetem_latency_ms,
+		    p->ifnetem_jitter_ms,
+		    (double) p->ifnetem_corruption_p / pscale,
+		    (double) p->ifnetem_reordering_p / pscale,
+		    p->ifnetem_reordering_ms,
+		    p->ifnetem_loss_recovery_ms);
+
 		if (p->ifnetem_loss_p_gr_bl == 0 &&
 		    p->ifnetem_loss_p_bl_br == 0 &&
 		    p->ifnetem_loss_p_bl_gr == 0 &&
@@ -1163,11 +1366,6 @@ print_netem_params(struct if_netem_params *p, const char *desc)
 		    (double) p->ifnetem_loss_p_bl_gr / pscale,
 		    (double) p->ifnetem_loss_p_br_bl / pscale);
 		}
-		printf(
-		    "\tcorruption                     %.3f%%\n"
-		    "\treordering                     %.3f%%\n\n",
-		    (double) p->ifnetem_corruption_p / pscale,
-		    (double) p->ifnetem_reordering_p / pscale);
 	}
 }
 
@@ -1351,7 +1549,6 @@ setexpensive(const char *vname, int value, int s, const struct afswtch *afp)
 		Perror(vname);
 }
 
-#ifdef SIOCSIFCONSTRAINED
 void
 setconstrained(const char *vname, int value, int s, const struct afswtch *afp)
 {
@@ -1361,7 +1558,6 @@ setconstrained(const char *vname, int value, int s, const struct afswtch *afp)
     if (ioctl(s, SIOCSIFCONSTRAINED, (caddr_t)&ifr) < 0)
         Perror(vname);
 }
-#endif
 
 static void
 setifmpklog(const char *vname, int value, int s, const struct afswtch *afp)
@@ -1423,17 +1619,11 @@ setprobeconnectivity(const char *vname, int value, int s, const struct afswtch *
 		Perror(vname);
 }
 
-#if defined(SIOCSQOSMARKINGMODE) && defined(SIOCSQOSMARKINGENABLED)
-
 void
 setqosmarking(const char *cmd, const char *arg, int s, const struct afswtch *afp)
 {
 	u_long ioc;
 
-#if (DEBUG | DEVELOPMENT)
-	printf("%s(%s, %s)\n", __func__, cmd, arg);
-#endif /* (DEBUG | DEVELOPMENT) */
-	
 	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
 	
 	if (strcmp(cmd, "mode") == 0) {
@@ -1443,6 +1633,8 @@ setqosmarking(const char *cmd, const char *arg, int s, const struct afswtch *afp
 			ifr.ifr_qosmarking_mode = IFRTYPE_QOSMARKING_FASTLANE;
         else if (strcmp(arg, "rfc4594") == 0)
             ifr.ifr_qosmarking_mode = IFRTYPE_QOSMARKING_RFC4594;
+        else if (strcmp(arg, "custom") == 0)
+            ifr.ifr_qosmarking_mode = IFRTYPE_QOSMARKING_CUSTOM;
 		else if (strcasecmp(arg, "none") == 0 || strcasecmp(arg, "off") == 0)
 			ifr.ifr_qosmarking_mode = IFRTYPE_QOSMARKING_MODE_NONE;
 		else
@@ -1495,68 +1687,6 @@ setfastlane(const char *cmd, const char *arg, int s, const struct afswtch *afp)
 	}
 }
 
-#else /* defined(SIOCSQOSMARKINGMODE) && defined(SIOCSQOSMARKINGENABLED) */
-
-void
-setfastlane(const char *cmd, const char *arg, int s, const struct afswtch *afp)
-{
-	int value;
-	u_long ioc;
-	
-	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
-	
-	if (strcmp(cmd, "capable") == 0)
-		ioc = SIOCSFASTLANECAPABLE;
-	else if (strcmp(cmd, "enable") == 0)
-		ioc = SIOCSFASTLEENABLED;
-	else
-		err(EX_USAGE, "fastlane takes capable or enabled");
-	
-	if (strcmp(arg, "1") == 0 || strcasecmp(arg, "on") == 0||
-	    strcasecmp(arg, "yes") == 0 || strcasecmp(arg, "true") == 0)
-		value = 1;
-	else if (strcmp(arg, "0") == 0 || strcasecmp(arg, "off") == 0||
-		 strcasecmp(arg, "no") == 0 || strcasecmp(arg, "false") == 0)
-		value = 0;
-	else
-		err(EX_USAGE, "bad value for fastlane %s", cmd);
-	
-	if (ioc == SIOCSFASTLANECAPABLE)
-		ifr.ifr_fastlane_capable = value;
-	else
-		ifr.ifr_fastlane_enabled = value;
-	
-	if (ioctl(s, ioc, (caddr_t)&ifr) < 0)
-		err(EX_OSERR, "ioctl(%s, %s)", cmd, arg);
-}
-
-
-void
-setqosmarking(const char *cmd, const char *arg, int s, const struct afswtch *afp)
-{
-	if (strcmp(cmd, "mode") == 0) {
-		if (strcmp(arg, "fastlane") == 0)
-			setfastlane("capable", "on", s, afp);
-		else if (strcmp(arg, "none") == 0)
-			setfastlane("capable", "off", s, afp);
-		else
-			err(EX_USAGE, "bad value for qosmarking mode: %s", arg);
-	} else if (strcmp(cmd, "enabled") == 0) {
-		if (strcmp(arg, "1") == 0 || strcasecmp(arg, "on") == 0||
-		    strcasecmp(arg, "yes") == 0 || strcasecmp(arg, "true") == 0)
-			setfastlane("enable", "on", s, afp);
-		else if (strcmp(arg, "0") == 0 || strcasecmp(arg, "off") == 0||
-			 strcasecmp(arg, "no") == 0 || strcasecmp(arg, "false") == 0)
-			setfastlane("enable", "off", s, afp);
-		else
-			err(EX_USAGE, "bad value for qosmarking enabled: %s", arg);
-	} else {
-		err(EX_USAGE, "qosmarking takes mode or enabled");
-	}
-}
-
-#endif /* defined(SIOCSQOSMARKINGMODE) && defined(SIOCSQOSMARKINGENABLED) */
-
 void
 setlowpowermode(const char *vname, int value, int s, const struct afswtch *afp)
 {
@@ -1565,6 +1695,233 @@ setlowpowermode(const char *vname, int value, int s, const struct afswtch *afp)
 
 	if (ioctl(s, SIOCSIFLOWPOWER, (caddr_t)&ifr) < 0)
 		Perror(vname);
+}
+
+void
+setifmarkwakepkt(const char *vname, int value, int s, const struct afswtch *afp)
+{
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+	ifr.ifr_intval = value;
+
+	if (ioctl(s, SIOCSIFMARKWAKEPKT, (caddr_t)&ifr) < 0)
+		Perror(vname);
+}
+
+void
+setnoackpri(const char *vname, int value, int s, const struct afswtch *afp)
+{
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+	ifr.ifr_noack_prio = value;
+
+	if (ioctl(s, SIOCSIFNOACKPRIO, (caddr_t)&ifr) < 0)
+		Perror(vname);
+}
+
+void
+setnoshaping(const char *vname, int value, int s, const struct afswtch *afp)
+{
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+	ifr.ifr_intval = value;
+	if (ioctl(s, SIOCSIFNOTRAFFICSHAPING, (caddr_t)&ifr) < 0)
+		Perror(vname);
+}
+
+void
+setmanagement(const char *vname, int value, int s, const struct afswtch *afp)
+{
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+	ifr.ifr_intval = value;
+	if (ioctl(s, SIOCSIFMANAGEMENT, (caddr_t)&ifr) < 0)
+		Perror(vname);
+}
+
+void
+setdisableinput(const char *vname, int value, int s, const struct afswtch *afp)
+{
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+	ifr.ifr_intval = value;
+	if (ioctl(s, SIOCSIFDISABLEINPUT, (caddr_t)&ifr) < 0)
+		Perror(vname);
+}
+
+void
+setultraconstrained(const char *vname, int value, int s, const struct afswtch *afp)
+{
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+	ifr.ifr_constrained = value;
+	if (ioctl(s, SIOCSIFULTRACONSTRAINED, (caddr_t)&ifr) < 0)
+		Perror(vname);
+}
+
+static void
+print_linkqualitymetric(int8_t lqm)
+{
+	printf("\tlink quality: %d ", lqm);
+	if (lqm == IFNET_LQM_THRESH_OFF)
+		printf("(off)");
+	else if (lqm == IFNET_LQM_THRESH_UNKNOWN)
+		printf("(unknown)");
+	else if (lqm > IFNET_LQM_THRESH_UNKNOWN &&
+			 lqm <= IFNET_LQM_THRESH_BAD)
+		printf("(bad)");
+	else if (lqm > IFNET_LQM_THRESH_UNKNOWN &&
+			 lqm <= IFNET_LQM_THRESH_POOR)
+		printf("(poor)");
+	else if (lqm > IFNET_LQM_THRESH_POOR &&
+			 lqm <= IFNET_LQM_THRESH_GOOD)
+		printf("(good)");
+	else
+		printf("(?)");
+}
+
+void
+setlinkqualitymetric(const char *val, int dummy __unused, int s,
+    const struct afswtch *afp)
+{
+	long lqm;
+	char *endptr = NULL;
+
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+
+	if (val == NULL) {
+		if (ioctl(s, SIOCGIFLINKQUALITYMETRIC, &ifr) != -1) {
+			print_linkqualitymetric(ifr.ifr_link_quality_metric);
+			printf("\n");
+			return;
+		}
+	}
+
+	lqm = strtol(val, &endptr, 0);
+	if (*endptr == 0) {
+		switch (lqm) {
+			case IFNET_LQM_THRESH_OFF:
+				fprintf(stderr, "# lqm value '%s' (off) cannot be set\n", val);
+				exit(EX_USAGE);
+			case IFNET_LQM_THRESH_UNKNOWN:
+				fprintf(stderr, "# lqm value '%s' (unknown) cannot be set\n", val);
+				exit(EX_USAGE);
+			case IFNET_LQM_THRESH_ABORT:
+			case IFNET_LQM_THRESH_MINIMALLY_VIABLE:
+			case IFNET_LQM_THRESH_POOR:
+			case IFNET_LQM_THRESH_GOOD:
+				break;
+			default:
+				fprintf(stderr, "# lqm value '%s' is invalid\n", val);
+				exit(EX_USAGE);
+		}
+	} else {
+		if (strcasecmp(val, "off") == 0) {
+				fprintf(stderr, "# lqm value '%s' cannot be set\n", val);
+				exit(EX_USAGE);
+		} else if (strcasecmp(val, "unknown") == 0) {
+				fprintf(stderr, "# lqm value '%s' cannot be set\n", val);
+				exit(EX_USAGE);
+		} else if (strcasecmp(val, "abort") == 0) {
+			lqm = IFNET_LQM_THRESH_ABORT;
+		} else if (strcasecmp(val, "bad") == 0) {
+			lqm = IFNET_LQM_THRESH_ABORT;
+		} else if (strcasecmp(val, "MINIMALLY_VIABLE") == 0) {
+			lqm = IFNET_LQM_THRESH_MINIMALLY_VIABLE;
+		} else if (strcasecmp(val, "poor") == 0) {
+			lqm = IFNET_LQM_THRESH_POOR;
+		} else if (strcasecmp(val, "good") == 0) {
+			lqm = IFNET_LQM_THRESH_GOOD;
+		} else {
+				fprintf(stderr, "# lqm value '%s' is invalid\n", val);
+				exit(EX_USAGE);
+		}
+	}
+
+	ifr.ifr_interface_state.valid_bitmask = IF_INTERFACE_STATE_LQM_STATE_VALID;
+	ifr.ifr_interface_state.lqm_state = (int8_t)lqm;
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+
+	if (ioctl(s, SIOCSIFINTERFACESTATE, (caddr_t)&ifr) < 0)
+		Perror("ioctl SIOCSIFINTERFACESTATE");
+}
+
+void
+setlinkcongested(const char *val, int dummy __unused, int s,
+    const struct afswtch *afp)
+{
+#ifdef SIOCGIFCONGESTEDLINK
+	char *endptr = NULL;
+
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+
+	if (val == NULL) {
+		if (ioctl(s, SIOCGIFCONGESTEDLINK, &ifr) != -1) {
+			printf("congested link: %d\n", ifr.ifr_intval);
+			return;
+		}
+	}
+
+	ifr.ifr_intval = (int)strtol(val, &endptr, 0);
+	if (*endptr != 0) {
+		fprintf(stderr, "# invalid value '%s'\n", val);
+		exit(EX_USAGE);
+	}
+
+	if (ioctl(s, SIOCSIFCONGESTEDLINK, (caddr_t)&ifr) < 0) {
+		Perror("ioctl SIOCSIFCONGESTEDLINK");
+	}
+#endif /* SIOCGIFCONGESTEDLINK */
+}
+
+void
+setlowpowerwake(const char *val, int dummy __unused, int s,
+    const struct afswtch *afp)
+{
+#ifdef SIOCSLOWPOWERWAKE
+	char *endptr = NULL;
+
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+
+	if (val == NULL) {
+		if (ioctl(s, SIOCGLOWPOWERWAKE, &ifr) != -1) {
+			printf("low power wake: %d\n", ifr.ifr_intval);
+			return;
+		}
+	}
+
+	ifr.ifr_intval = (int)strtol(val, &endptr, 0);
+	if (*endptr != 0) {
+		fprintf(stderr, "# invalid value '%s'\n", val);
+		exit(EX_USAGE);
+	}
+
+	if (ioctl(s, SIOCSLOWPOWERWAKE, (caddr_t)&ifr) < 0) {
+		Perror("ioctl SIOCSLOWPOWERWAKE");
+	}
+#endif /* SIOCSLOWPOWERWAKE */
+}
+
+void
+setinbandwakepacket(const char *val, int dummy __unused, int s,
+    const struct afswtch *afp)
+{
+#ifdef SIOCSINBANDWAKEPKT
+	char *endptr = NULL;
+
+	strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
+
+	if (val == NULL) {
+		if (ioctl(s, SIOCGINBANDWAKEPKT, &ifr) != -1) {
+			printf("inband wake packet: %d\n", ifr.ifr_intval);
+			return;
+		}
+	}
+
+	ifr.ifr_intval = (int)strtol(val, &endptr, 0);
+	if (*endptr != 0) {
+		fprintf(stderr, "# invalid value '%s'\n", val);
+		exit(EX_USAGE);
+	}
+
+	if (ioctl(s, SIOCSINBANDWAKEPKT, (caddr_t)&ifr) < 0) {
+		Perror("ioctl SIOCSINBANDWAKEPKT");
+	}
+#endif /* SIOCSINBANDWAKEPKT */
 }
 
 struct str2num {
@@ -1664,29 +2021,92 @@ show_routermode6(void)
 	}
 }
 
+#define	IFHWASSISTBITS \
+"\020\1CSUM_IP\2CSUM_TCP\3CSUM_UDP\4CSUM_IP_FRAGS\5CSUM_FRAGMENT\6CSUM_TCPIPV6\7CSUM_UDPIPV6" \
+"\10CSUM_FRAGMENT_IPV6\15CSUM_PARTIAL\16CSUM_ZERO_INVERT" \
+"\21VLAN_TAGGING\22VLAN_MTU\25MULTIPAGES\26TSO_V4\27TSO_V6" \
+"\30TXSTATUS\31HW_TIMESTAMP\32SW_TIMESTAMP\35LRO\36RX_CSUM "
+
+static void
+show_hwassist(void)
+{
+	int mib[6];
+	char *buf = NULL;
+	size_t buf_len = 0;
+	struct if_msghdr *ifm;
+
+	mib[0] = CTL_NET;
+	mib[1] = PF_ROUTE;
+	mib[2] = 0;
+	mib[3] = AF_LINK;
+	mib[4] = NET_RT_IFLIST;
+	mib[5] = if_nametoindex(name);
+
+	if (sysctl(mib, 6, NULL, &buf_len, NULL, 0) == -1) {
+		perror("sysctl");
+		goto done;
+	}
+	buf = calloc(buf_len, 1);
+	if (buf == NULL) {
+		perror("calloc");
+		goto done;
+	}
+	if (sysctl(mib, 6, buf, &buf_len, NULL, 0) == -1) {
+		perror("sysctl");
+		goto done;
+	}
+	ifm = (struct if_msghdr *)(void *)buf;
+	if (ifm->ifm_data.ifi_hwassist != 0) {
+		printb("\thwassist", ifm->ifm_data.ifi_hwassist, IFHWASSISTBITS);
+		printf("\n");
+	}
+
+done:
+	if (buf != NULL) {
+		free(buf);
+	}
+}
+
+static void
+show_mtu(int s, struct ifreq * ifr)
+{
+	if (ioctl(s, SIOCGIFDEVMTU, ifr) == 0) {
+		struct ifdevmtu *	devmtu_p;
+
+		devmtu_p = &ifr->ifr_devmtu;
+		printf("\tmax mtu: %d\n", devmtu_p->ifdm_max);
+	}
+}
+
+
 #define	IFFBITS \
 "\020\1UP\2BROADCAST\3DEBUG\4LOOPBACK\5POINTOPOINT\6SMART\7RUNNING" \
 "\10NOARP\11PROMISC\12ALLMULTI\13OACTIVE\14SIMPLEX\15LINK0\16LINK1\17LINK2" \
 "\20MULTICAST"
 
 #define	IFEFBITS \
-"\020\1AUTOCONFIGURING\4PROBE_CONNECTIVITY\5FASTLN_CAP\6IPV6_DISABLED\7ACCEPT_RTADV\10TXSTART\11RXPOLL" \
-"\12VLAN\13BOND\14ARPLL\15CLAT46\16NOAUTOIPV6LL\17EXPENSIVE\20ROUTER4" \
+"\020\1AUTOCONFIGURING\4PROBE_CONNECTIVITY\5ADV_REPORT\6IPV6_DISABLED\7ACCEPT_RTADV\10TXSTART\11RXPOLL" \
+"\12VLAN\13BOND\14ARPLL\15CLAT46\16NOAUTOIPV6LL\17EXPENSIVE\20ROUTER4\21CLONE" \
 "\22LOCALNET_PRIVATE\23ND6ALT\24RESTRICTED_RECV\25AWDL\26NOACKPRI" \
 "\27AWDL_RESTRICTED\30CL2K\31ECN_ENABLE\32ECN_DISABLE\33CHANNEL_DRV\34CA" \
 "\35SENDLIST\36DIRECTLINK\37FASTLN_ON\40UPDOWNCHANGE"
 
 #define	IFXFBITS \
 "\020\1WOL\2TIMESTAMP\3NOAUTONX\4LEGACY\5TXLOWINET\6RXLOWINET\7ALLOCKPI" \
-"\10LOWPOWER\11MPKLOG\12CONSTRAINED"
+"\10LOWPOWER\11MPKLOG\12CONSTRAINED\13LOWLAT\14MARKWKPKT\15FPD\16NOSHAPING" \
+"\17MANAGEMENT\20ULTRA_CONSTRAINED\21IS_VPN\22DELAYWAKEPKTEVENT\23DISABLE_INPUT" \
+"\24CONGESTED_LINK\25COMPANIONLINK" \
+"\26RXFLOWSTEERING\030LINK_HEURISTICS\31LHOF\32POINTOPOINT_MDNS" \
+"\33INBAND_WAKE_PKT\34LOW_POWER_WAKE"
 
 #define	IFCAPBITS \
 "\020\1RXCSUM\2TXCSUM\3VLAN_MTU\4VLAN_HWTAGGING\5JUMBO_MTU" \
 "\6TSO4\7TSO6\10LRO\11AV\12TXSTATUS\13CHANNEL_IO\14HW_TIMESTAMP\15SW_TIMESTAMP" \
-"\16PARTIAL_CSUM\17ZEROINVERT_CSUM"
+"\16PARTIAL_CSUM\17ZEROINVERT_CSUM\20LRO_NUM_SEG"
 
 #define	IFRLOGF_BITS \
 "\020\1DLIL\21FAMILY\31DRIVER\35FIRMWARE"
+
 
 /*
  * Print the status of the interface.  If an address family was
@@ -1735,13 +2155,11 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 		if (ifindex != 0)
 			printf(" index %u", ifindex);
 	}
-#ifdef SIOCGIFCONSTRAINED
-    // Constrained is stored in if_xflags which isn't exposed directly
-    if (ioctl(s, SIOCGIFCONSTRAINED, (caddr_t)&ifr) == 0 &&
-        ifr.ifr_constrained != 0) {
-        printf(" constrained");
-    }
-#endif
+	// Constrained is stored in if_xflags which isn't exposed directly
+	if (ioctl(s, SIOCGIFCONSTRAINED, (caddr_t)&ifr) == 0 &&
+	    ifr.ifr_constrained != 0) {
+		printf(" constrained");
+	}
 	putchar('\n');
 
 	if (verbose && ioctl(s, SIOCGIFEFLAGS, (caddr_t)&ifr) != -1 &&
@@ -1766,6 +2184,10 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 			printb("\tcapabilities", ifr.ifr_reqcap, IFCAPBITS);
 			putchar('\n');
 		}
+	}
+
+	if (verbose) {
+		show_hwassist();
 	}
 
 	tunnel_status(s);
@@ -1809,8 +2231,9 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 #endif
 	if (allfamilies)
 		af_other_status(s);
-	else if (afp->af_other_status != NULL)
-		afp->af_other_status(s);
+	else if (afp->af_other_status != NULL) {
+		call_af_other_status(afp, s);
+	}
 
 	strlcpy(ifs.ifs_name, name, sizeof ifs.ifs_name);
 	if (ioctl(s, SIOCGIFSTATUS, &ifs) == 0) 
@@ -1819,6 +2242,11 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 	/* The rest is for when verbose is set; if not set, we're done */
 	if (!verbose)
 		goto done;
+
+	show_mtu(s, &ifr);
+	if (ioctl(s, SIOCGIFGENERATIONID, &ifr) != -1) {
+		printf("\tgeneration id: %llu\n", ifr.ifr_creation_generation_id);
+	}
 
 	if (ioctl(s, SIOCGIFTYPE, &ifr) != -1) {
 		char *c = ift2str(ifr.ifr_type.ift_type,
@@ -1865,37 +2293,8 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 	}
 
 	if (ioctl(s, SIOCGIFLINKQUALITYMETRIC, &ifr) != -1) {
-		int lqm = ifr.ifr_link_quality_metric;
-		if (verbose > 1) {
-			printf("\tlink quality: %d ", lqm);
-			if (lqm == IFNET_LQM_THRESH_OFF)
-				printf("(off)");
-			else if (lqm == IFNET_LQM_THRESH_UNKNOWN)
-				printf("(unknown)");
-			else if (lqm > IFNET_LQM_THRESH_UNKNOWN &&
-				 lqm <= IFNET_LQM_THRESH_BAD)
-				printf("(bad)");
-			else if (lqm > IFNET_LQM_THRESH_UNKNOWN &&
-				 lqm <= IFNET_LQM_THRESH_POOR)
-				printf("(poor)");
-			else if (lqm > IFNET_LQM_THRESH_POOR &&
-			    lqm <= IFNET_LQM_THRESH_GOOD)
-				printf("(good)");
-			else
-				printf("(?)");
-			printf("\n");
-		} else if (lqm > IFNET_LQM_THRESH_UNKNOWN) {
-			printf("\tlink quality: %d ", lqm);
-			if (lqm <= IFNET_LQM_THRESH_BAD)
-				printf("(bad)");
-			else if (lqm <= IFNET_LQM_THRESH_POOR)
-				printf("(poor)");
-			else if (lqm <= IFNET_LQM_THRESH_GOOD)
-				printf("(good)");
-			else
-				printf("(?)");
-			printf("\n");
-		}
+		print_linkqualitymetric(ifr.ifr_link_quality_metric);
+		printf("\n");
 	}
 
 	{
@@ -1931,21 +2330,8 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 			    ifr.ifr_interface_state.valid_bitmask &
 			    IF_INTERFACE_STATE_LQM_STATE_VALID) {
 				int8_t lqm = ifr.ifr_interface_state.lqm_state;
-				
-				printf(" lqm: %d", lqm);
-				
-				if (lqm == IFNET_LQM_THRESH_OFF)
-					printf("(off)");
-				else if (lqm == IFNET_LQM_THRESH_UNKNOWN)
-					printf("(unknown)");
-				else if (lqm == IFNET_LQM_THRESH_BAD)
-					printf("(bad)");
-				else if (lqm == IFNET_LQM_THRESH_POOR)
-					printf("(poor)");
-				else if (lqm == IFNET_LQM_THRESH_GOOD)
-					printf("(good)");
-				else
-					printf("(?)");
+
+				print_linkqualitymetric(lqm);
 			}
 		}
 		printf("\n");
@@ -2100,15 +2486,14 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 			    ifr.ifr_start_delay_timeout/1000);
 		}
 	}
-#if defined(IFCAP_HW_TIMESTAMP) && defined(IFCAP_SW_TIMESTAMP)
-	if ((curcap & (IFCAP_HW_TIMESTAMP | IFCAP_SW_TIMESTAMP)) &&
+
+    if ((curcap & (IFCAP_HW_TIMESTAMP | IFCAP_SW_TIMESTAMP)) &&
 	    ioctl(s, SIOCGIFTIMESTAMPENABLED, &ifr) != -1) {
 		printf("\ttimestamp: %s\n",
 		       (ifr.ifr_intval != 0) ? "enabled" : "disabled");
 	}
-#endif
-#if defined(SIOCGQOSMARKINGENABLED) && defined(SIOCGQOSMARKINGMODE)
-	if (ioctl(s, SIOCGQOSMARKINGENABLED, &ifr) != -1) {
+
+    if (ioctl(s, SIOCGQOSMARKINGENABLED, &ifr) != -1) {
 		printf("\tqosmarking enabled: %s mode: ",
 		       ifr.ifr_qosmarking_enabled ? "yes" : "no");
 		if (ioctl(s, SIOCGQOSMARKINGMODE, &ifr) != -1) {
@@ -2119,6 +2504,9 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
                 case IFRTYPE_QOSMARKING_RFC4594:
                     printf("RFC4594\n");
                     break;
+                case IFRTYPE_QOSMARKING_CUSTOM:
+                    printf("custom\n");
+                    break;
 				case IFRTYPE_QOSMARKING_MODE_NONE:
 					printf("none\n");
 					break;
@@ -2128,11 +2516,15 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 			}
 		}
 	}
-#endif /* defined(SIOCGQOSMARKINGENABLED) && defined(SIOCGQOSMARKINGMODE) */
 
 	if (ioctl(s, SIOCGIFLOWPOWER, &ifr) != -1) {
 		printf("\tlow power mode: %s\n",
 		       (ifr.ifr_low_power_mode != 0) ? "enabled" : "disabled");
+	}
+	if (ioctl(s, SIOCGIFL4S, &ifr) != -1 && ifr.ifr_l4s_mode != 0) {
+		// We don't show anything if default setting is used
+		printf("\tL4S: %s\n",
+		       (ifr.ifr_l4s_mode == 1) ? "enabled" : "disabled");
 	}
 	if (ioctl(s, SIOCGIFMPKLOG, &ifr) != -1) {
 		printf("\tmulti layer packet logging (mpklog): %s\n",
@@ -2140,7 +2532,6 @@ status(const struct afswtch *afp, const struct sockaddr_dl *sdl,
 	}
 	show_routermode(s);
 	show_routermode6();
-
 done:
 	close(s);
 	return;
@@ -2249,8 +2640,8 @@ clat46_addr(int s, char * if_name)
 	strlcpy(ifr.ifclat46_name, if_name, sizeof(ifr.ifclat46_name));
 
 	if (ioctl(s, SIOCGIFCLAT46ADDR, &ifr) < 0) {
-		if (errno != ENOENT)
-			syslog(LOG_WARNING, "ioctl (SIOCGIFCLAT46ADDR): %d", errno);
+		if (errno != ENOENT && errno != ENOMEM && errno != EPERM)
+			warn("ioctl (SIOCGIFCLAT46ADDR)");
 		return;
 	}
 
@@ -2270,8 +2661,8 @@ nat64_status(int s, char * if_name)
 	strlcpy(ifr.ifnat64_name, if_name, sizeof(ifr.ifnat64_name));
 
 	if (ioctl(s, SIOCGIFNAT64PREFIX, &ifr) < 0) {
-		if (errno != ENOENT)
-			syslog(LOG_WARNING, "ioctl(SIOCGIFNAT64PREFIX): %d", errno);
+		if (errno != ENOENT && errno != ENOMEM && errno != EPERM)
+			warn("ioctl(SIOCGIFNAT64PREFIX)");
 		return;
 	}
 
@@ -2332,59 +2723,6 @@ printb(const char *s, unsigned v, const char *bits)
 		putchar('>');
 	}
 }
-
-#ifndef __APPLE__
-void
-ifmaybeload(const char *name)
-{
-#define MOD_PREFIX_LEN		3	/* "if_" */
-	struct module_stat mstat;
-	int fileid, modid;
-	char ifkind[IFNAMSIZ + MOD_PREFIX_LEN], ifname[IFNAMSIZ], *dp;
-	const char *cp;
-
-	/* loading suppressed by the user */
-	if (noload)
-		return;
-
-	/* trim the interface number off the end */
-	strlcpy(ifname, name, sizeof(ifname));
-	for (dp = ifname; *dp != 0; dp++)
-		if (isdigit(*dp)) {
-			*dp = 0;
-			break;
-		}
-
-	/* turn interface and unit into module name */
-	strlcpy(ifkind, "if_", sizeof(ifkind));
-	strlcpy(ifkind + MOD_PREFIX_LEN, ifname,
-	    sizeof(ifkind) - MOD_PREFIX_LEN);
-
-	/* scan files in kernel */
-	mstat.version = sizeof(struct module_stat);
-	for (fileid = kldnext(0); fileid > 0; fileid = kldnext(fileid)) {
-		/* scan modules in file */
-		for (modid = kldfirstmod(fileid); modid > 0;
-		     modid = modfnext(modid)) {
-			if (modstat(modid, &mstat) < 0)
-				continue;
-			/* strip bus name if present */
-			if ((cp = strchr(mstat.name, '/')) != NULL) {
-				cp++;
-			} else {
-				cp = mstat.name;
-			}
-			/* already loaded? */
-			if (strncmp(ifname, cp, strlen(ifname) + 1) == 0 ||
-			    strncmp(ifkind, cp, strlen(ifkind) + 1) == 0)
-				return;
-		}
-	}
-
-	/* not present, we should try to load it */
-	kldload(ifkind);
-}
-#endif
 
 static struct cmd basic_cmds[] = {
 	DEF_CMD("up",		IFF_UP,		setifflags),
@@ -2493,10 +2831,8 @@ static struct cmd basic_cmds[] = {
 	DEF_CMD("-cl2k",	0,		setcl2k),
 	DEF_CMD("expensive",	1,		setexpensive),
 	DEF_CMD("-expensive",	0,		setexpensive),
-#ifdef SIOCSIFCONSTRAINED
     DEF_CMD("constrained",  1,      setconstrained),
     DEF_CMD("-constrained", 0,      setconstrained),
-#endif
 	DEF_CMD("timestamp",	1,		settimestamp),
 	DEF_CMD("-timestamp",	0,		settimestamp),
 	DEF_CMD_ARG("ecn",			setecnmode),
@@ -2511,6 +2847,22 @@ static struct cmd basic_cmds[] = {
 	DEF_CMD("available",	1,	setifavailability),
 	DEF_CMD("-available",	0,	setifavailability),
 	DEF_CMD("unavailable",	0,	setifavailability),
+	DEF_CMD("markwakepkt",	1,	setifmarkwakepkt),
+	DEF_CMD("-markwakepkt",	0,	setifmarkwakepkt),
+	DEF_CMD("noackpri",  1,      setnoackpri),
+	DEF_CMD("-noackpri", 0,      setnoackpri),
+	DEF_CMD("noshaping",  1,      setnoshaping),
+	DEF_CMD("-noshaping", 0,      setnoshaping),
+	DEF_CMD("management", 1,      setmanagement),
+	DEF_CMD("-management", 0,      setmanagement),
+	DEF_CMD("disableinput", 1,      setdisableinput),
+	DEF_CMD("-disableinput", 0,      setdisableinput),
+	DEF_CMD("ultraconstrained",  1,      setultraconstrained),
+	DEF_CMD("-ultraconstrained", 0,      setultraconstrained),
+	DEF_CMD_OPTARG("lqm", setlinkqualitymetric),
+	DEF_CMD_OPTARG("linkcongested", setlinkcongested),
+	DEF_CMD_OPTARG("lowpowerwake", setlowpowerwake),
+	DEF_CMD_OPTARG("inbandwakepacket", setinbandwakepacket),
 };
 
 static __constructor void
@@ -2689,4 +3041,46 @@ iffunct2str(u_int32_t functional_type)
 			break;
 	}
 	return str;
+}
+
+static void freeformat(void)
+{
+
+	if (f_inet != NULL)
+		free(f_inet);
+	if (f_inet6 != NULL)
+		free(f_inet6);
+	if (f_ether != NULL)
+		free(f_ether);
+	if (f_addr != NULL)
+		free(f_addr);
+}
+
+static void setformat(char *input)
+{
+	char	*formatstr, *category, *modifier;
+
+	formatstr = strdup(input);
+	while ((category = strsep(&formatstr, ",")) != NULL) {
+		modifier = strchr(category, ':');
+		if (modifier == NULL || modifier[1] == '\0') {
+			warnx("Skipping invalid format specification: %s\n",
+				category);
+			continue;
+		}
+
+		/* Split the string on the separator, then seek past it */
+		modifier[0] = '\0';
+		modifier++;
+
+		if (strcmp(category, "addr") == 0)
+			f_addr = strdup(modifier);
+		else if (strcmp(category, "ether") == 0)
+			f_ether = strdup(modifier);
+		else if (strcmp(category, "inet") == 0)
+			f_inet = strdup(modifier);
+		else if (strcmp(category, "inet6") == 0)
+			f_inet6 = strdup(modifier);
+	}
+	free(formatstr);
 }
