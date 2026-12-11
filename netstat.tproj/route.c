@@ -85,10 +85,27 @@
 #include <time.h>
 #include "netstat.h"
 
+#include "network_cmds_lib.h"
+
 /* alignment constraint for routing socket */
 #define ROUNDUP(a) \
        ((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
 #define ADVANCE(x, n) (x += ROUNDUP((n)->sa_len))
+
+#ifdef XSO_ROUTEPCB
+#include <net/route_private.h>
+
+#define ROUNDUP64(a) \
+	((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint64_t) - 1))) : sizeof(uint64_t))
+#define ADVANCE64(x, n) (((char *)x) += ROUNDUP64(n))
+
+#define ALL_XGN_KIND_ROUTEPCB (XSO_SOCKET | XSO_RCVBUF | XSO_SNDBUF | XSO_STATS | XSO_ROUTEPCB)
+
+struct xgen_n {
+	u_int32_t	xgn_len;	/* length of this structure */
+	u_int32_t	xgn_kind;	/* type of structure */
+};
+#endif /* XSO_ROUTEPCB */
 
 /*
  * Definitions for showing gateway flags.
@@ -132,11 +149,20 @@ typedef union {
 	u_short	u_data[128];
 } sa_u;
 
-static void np_rtentry __P((struct rt_msghdr2 *));
-static void p_sockaddr __P((struct sockaddr *, struct sockaddr *, int, int));
-static void p_flags __P((int, char *));
+static void np_rtentry(struct netstat_parameters *, struct rt_msghdr2 *);
+static void p_sockaddr(struct netstat_parameters *, struct sockaddr *, struct sockaddr *, int, int);
 static uint32_t forgemask __P((uint32_t));
 static void domask __P((char *, uint32_t, uint32_t));
+
+#define p_flags(f, format) do { \
+	char name[33], *flags; \
+	struct bits *p = bits; \
+	for (flags = name; p->b_mask; p++) \
+		if (p->b_mask & f) \
+			*flags++ = p->b_val; \
+	*flags = '\0'; \
+	printf(format, name); \
+} while (0)
 
 /*
  * Print address family header before a section of the routing table.
@@ -173,25 +199,25 @@ pr_family(int af)
 #define	WID_DST(af) 	18	/* width of destination column */
 #define	WID_GW(af)	18	/* width of gateway column */
 #define	WID_RT_IFA(af)	18	/* width of source column */
-#define	WID_IF(af)	7	/* width of netif column */
+#define	WID_IF(af)	14	/* width of netif column */
 #else
 #define	WID_DST(af) \
-	((af) == AF_INET6 ? (lflag ? 39 : (nflag ? 39: 18)) : 18)
+((af) == AF_INET6 ? (params->Wflag ? 53 : (params->lflag ? 39 : (params->nflag ? 39: 18))) : 18)
 #define	WID_GW(af) \
-	((af) == AF_INET6 ? (lflag ? 31 : (nflag ? 31 : 18)) : 18)
+	((af) == AF_INET6 ? (params->Wflag ? 53 : (params->lflag ? 39 : (params->nflag ? 39: 18))) : 18)
 #define	WID_RT_IFA(af) \
-	((af) == AF_INET6 ? (lflag ? 39 : (nflag ? 39 : 18)) : 18)
-#define	WID_IF(af)	((af) == AF_INET6 ? 8 : 7)
+	((af) == AF_INET6 ? (params->Wflag ? 53 : (params->lflag ? 39 : (params->nflag ? 39: 18))) : 18)
+#define	WID_IF(af)	14
 #endif /*INET6*/
 
 /*
  * Print header for routing table columns.
  */
 void
-pr_rthdr(int af)
+pr_rthdr(struct netstat_parameters * params, int af)
 {
-	if (lflag) {
-		if (lflag > 2)
+	if (params->lflag) {
+		if (params->lflag > 2)
 			printf("%-*.*s %-*.*s %-*.*s %-10.10s %6.6s %8.8s %6.6s %*.*s %6s "
 				"%10s %10s %8s %8s %8s\n",
 				WID_DST(af), WID_DST(af), "Destination",
@@ -200,7 +226,7 @@ pr_rthdr(int af)
 				"Flags", "Refs", "Use", "Mtu",
 				WID_IF(af), WID_IF(af), "Netif", "Expire",
 				"rtt(ms)", "rttvar(ms)", "recvpipe", "sendpipe", "ssthresh");
-		else if (lflag > 1)
+		else if (params->lflag > 1)
 			printf("%-*.*s %-*.*s %-*.*s %-10.10s %6.6s %8.8s %6.6s %*.*s %6s "
 				"%10s %10s\n",
 				WID_DST(af), WID_DST(af), "Destination",
@@ -227,15 +253,16 @@ pr_rthdr(int af)
 /*
  * Print routing tables.
  */
-void
-routepr(void)
+int
+routepr(struct netstat_parameters *params)
 {
 	size_t extra_space;
 	size_t needed;
 	int mib[6];
-	char *buf, *next, *lim;
+	char *buf = NULL, *next, *lim;
 	struct rt_msghdr2 *rtm;
 	int try = 1;
+	int retval = 0;
 
 	printf("Routing tables\n");
 
@@ -247,7 +274,8 @@ routepr(void)
 	mib[4] = NET_RT_DUMP2;
 	mib[5] = 0;
 	if (sysctl(mib, 6, NULL, &needed, NULL, 0) < 0) {
-		err(1, "sysctl: net.route.0.0.dump estimate");
+		warn("sysctl: net.route.0.0.dump estimate");
+		return -1;
 	}
 	/* allocate extra space in case the table grows */
 	extra_space = needed / 2;
@@ -255,7 +283,8 @@ routepr(void)
 		needed += extra_space;
 	}
 	if ((buf = malloc(needed)) == 0) {
-		err(2, "malloc(%lu)", (unsigned long)needed);
+		warn("malloc(%lu)", (unsigned long)needed);
+		return -1;
 	}
 	if (sysctl(mib, 6, buf, &needed, NULL, 0) < 0) {
 #define MAX_TRIES	10
@@ -265,13 +294,19 @@ routepr(void)
 			try++;
 			goto again;
 		}
-		err(1, "sysctl: net.route.0.0.dump");
+		warn("sysctl: net.route.0.0.dump");
+		retval = -1;
+		goto done;
 	}
 	lim  = buf + needed;
 	for (next = buf; next < lim; next += rtm->rtm_msglen) {
 		rtm = (struct rt_msghdr2 *)next;
-		np_rtentry(rtm);
+		np_rtentry(params, rtm);
 	}
+done:
+	free(buf);
+
+	return 0;
 }
 
 static void
@@ -290,7 +325,7 @@ get_rtaddrs(int addrs, struct sockaddr *sa, struct sockaddr **rti_info)
 }
 
 static void
-np_rtentry(struct rt_msghdr2 *rtm)
+np_rtentry(struct netstat_parameters *params, struct rt_msghdr2 *rtm)
 {
 	struct sockaddr *sa = (struct sockaddr *)(rtm + 1);
 	struct sockaddr *rti_info[RTAX_MAX];
@@ -305,18 +340,18 @@ np_rtentry(struct rt_msghdr2 *rtm)
 	 */
 	if ((rtm->rtm_flags & RTF_WASCLONED) &&
 	    (rtm->rtm_parentflags & RTF_PRCLONING) &&
-	    !aflag) {
+	    !params->aflag) {
 			return;
 	}
 
-	if (lflag > 1 && zflag != 0 && rtm->rtm_rmx.rmx_rtt == 0 && rtm->rtm_rmx.rmx_rttvar == 0)
+	if (params->lflag > 1 && params->zflag != 0 && rtm->rtm_rmx.rmx_rtt == 0 && rtm->rtm_rmx.rmx_rttvar == 0)
 		return;
 	fam = sa->sa_family;
-	if (af != AF_UNSPEC && af != fam)
+	if (params->af != AF_UNSPEC && params->af != fam)
 		return;
 	if (fam != old_fam) {
 		pr_family(fam);
-		pr_rthdr(fam);
+		pr_rthdr(params, fam);
 		old_fam = fam;
 	}
 	get_rtaddrs(rtm->rtm_addrs, sa, rti_info);
@@ -326,20 +361,20 @@ np_rtentry(struct rt_msghdr2 *rtm)
 	bzero(&mask, sizeof(mask));
 	if ((rtm->rtm_addrs & RTA_NETMASK))
 		bcopy(rti_info[RTAX_NETMASK], &mask, rti_info[RTAX_NETMASK]->sa_len);
-	p_sockaddr(&addr.u_sa, &mask.u_sa, rtm->rtm_flags,
+	p_sockaddr(params, &addr.u_sa, &mask.u_sa, rtm->rtm_flags,
 	    WID_DST(addr.u_sa.sa_family));
 
-	p_sockaddr(rti_info[RTAX_GATEWAY], NULL, RTF_HOST,
+	p_sockaddr(params, rti_info[RTAX_GATEWAY], NULL, RTF_HOST,
 	    WID_GW(addr.u_sa.sa_family));
 
-	if (lflag && (rtm->rtm_addrs & RTA_IFA)) {
-		p_sockaddr(rti_info[RTAX_IFA], NULL, RTF_HOST,
+	if (params->lflag && (rtm->rtm_addrs & RTA_IFA)) {
+		p_sockaddr(params, rti_info[RTAX_IFA], NULL, RTF_HOST,
 		    WID_RT_IFA(addr.u_sa.sa_family));
 	}
 	
 	p_flags(rtm->rtm_flags, "%-10.10s ");
 
-	if (lflag) {
+	if (params->lflag) {
 		printf("%6u %8u ", rtm->rtm_refcnt, (unsigned int)rtm->rtm_use);
 		if (rtm->rtm_rmx.rmx_mtu != 0)
 			printf("%6u ", rtm->rtm_rmx.rmx_mtu);
@@ -365,7 +400,7 @@ np_rtentry(struct rt_msghdr2 *rtm)
 	} else {
 		printf(" %6s", "");
 	}
-	if (lflag > 1) {
+	if (params->lflag > 1) {
 		if (rtm->rtm_rmx.rmx_rtt != 0)
 			printf(" %6u.%03u", rtm->rtm_rmx.rmx_rtt / 1000,
 			       rtm->rtm_rmx.rmx_rtt % 1000);
@@ -376,7 +411,7 @@ np_rtentry(struct rt_msghdr2 *rtm)
 			       rtm->rtm_rmx.rmx_rttvar % 1000);
 		else
 			printf(" %10s", "");
-		if (lflag > 2) {
+		if (params->lflag > 2) {
 			if (rtm->rtm_rmx.rmx_recvpipe != 0)
 				printf(" %8u", rtm->rtm_rmx.rmx_recvpipe);
 			else
@@ -395,7 +430,7 @@ np_rtentry(struct rt_msghdr2 *rtm)
 }
 
 static void
-p_sockaddr(struct sockaddr *sa, struct sockaddr *mask, int flags, int width)
+p_sockaddr(struct netstat_parameters * params, struct sockaddr *sa, struct sockaddr *mask, int flags, int width)
 {
 	char workbuf[128], *cplim;
 	char *cp = workbuf;
@@ -409,13 +444,13 @@ p_sockaddr(struct sockaddr *sa, struct sockaddr *mask, int flags, int width)
 		    (ntohl(((struct sockaddr_in *)mask)->sin_addr.s_addr) == 0L || mask->sa_len == 0))
 				cp = "default" ;
 		else if (flags & RTF_HOST)
-			cp = routename(sin->sin_addr.s_addr);
+			cp = routename(params, sin->sin_addr.s_addr);
 		else if (mask)
-			cp = netname(sin->sin_addr.s_addr,
+			cp = netname(params, sin->sin_addr.s_addr,
 			    ntohl(((struct sockaddr_in *)mask)->
 			    sin_addr.s_addr));
 		else
-			cp = netname(sin->sin_addr.s_addr, 0L);
+			cp = netname(params, sin->sin_addr.s_addr, 0L);
 		break;
 	    }
 
@@ -437,11 +472,11 @@ p_sockaddr(struct sockaddr *sa, struct sockaddr *mask, int flags, int width)
 		}
 
 		if (flags & RTF_HOST)
-		    cp = routename6(sa6);
+		    cp = routename6(params, sa6);
 		else if (mask)
-		    cp = netname6(sa6, mask);
+		    cp = netname6(params, sa6, mask);
 		else
-		    cp = netname6(sa6, NULL);
+		    cp = netname6(params, sa6, NULL);
 		break;
 	    }
 #endif /*INET6*/
@@ -494,40 +529,27 @@ p_sockaddr(struct sockaddr *sa, struct sockaddr *mask, int flags, int width)
 	if (width < 0 ) {
 		printf("%s ", cp);
 	} else {
-		if (nflag)
+		if (params->nflag)
 			printf("%-*s ", width, cp);
 		else
 			printf("%-*.*s ", width, width, cp);
 	}
 }
 
-static void
-p_flags(int f, char *format)
-{
-	char name[33], *flags;
-	struct bits *p = bits;
-
-	for (flags = name; p->b_mask; p++)
-		if (p->b_mask & f)
-			*flags++ = p->b_val;
-	*flags = '\0';
-	printf(format, name);
-}
-
 char *
-routename(uint32_t in)
+routename(struct netstat_parameters *params, uint32_t in)
 {
 	char *cp;
 	static char line[MAXHOSTNAMELEN];
 	struct hostent *hp;
 
 	cp = 0;
-	if (!nflag) {
+	if (!params->nflag) {
 		hp = gethostbyaddr((char *)&in, sizeof (struct in_addr),
 			AF_INET);
 		if (hp) {
 			cp = hp->h_name;
-			 //### trimdomain(cp, strlen(cp));
+			cp = clean_non_printable(hp->h_name, strlen(hp->h_name));
 		}
 	}
 	if (cp) {
@@ -588,7 +610,7 @@ domask(char *dst, uint32_t addr, uint32_t mask)
  * The address is assumed to be that of a net or subnet, not a host.
  */
 char *
-netname(uint32_t in, uint32_t mask)
+netname(struct netstat_parameters *params, uint32_t in, uint32_t mask)
 {
 	char *cp = 0;
 	static char line[MAXHOSTNAMELEN];
@@ -599,7 +621,7 @@ netname(uint32_t in, uint32_t mask)
 	i = ntohl(in);
 	dmask = forgemask(i);
 	omask = mask;
-	if (!nflag && i) {
+	if (!params->nflag && i) {
 		net = i & dmask;
 		if (!(np = getnetbyaddr(i, AF_INET)) && net != i)
 			np = getnetbyaddr(net, AF_INET);
@@ -644,7 +666,7 @@ netname(uint32_t in, uint32_t mask)
 
 #ifdef INET6
 char *
-netname6(struct sockaddr_in6 *sa6, struct sockaddr *sam)
+netname6(struct netstat_parameters *params, struct sockaddr_in6 *sa6, struct sockaddr *sam)
 {
 	static char line[MAXHOSTNAMELEN];
 	u_char *lim;
@@ -696,19 +718,19 @@ netname6(struct sockaddr_in6 *sa6, struct sockaddr *sam)
 	if (masklen == 0 && IN6_IS_ADDR_UNSPECIFIED(&sa6->sin6_addr))
 		return("default");
 
-	if (nflag)
+	if (params->nflag)
 		flag |= NI_NUMERICHOST;
 	getnameinfo((struct sockaddr *)sa6, sa6->sin6_len, line, sizeof(line),
 		    NULL, 0, flag);
 
-	if (nflag)
+	if (params->nflag)
 		snprintf(&line[strlen(line)], sizeof(line) - strlen(line), "/%d", masklen);
 
 	return line;
 }
 
 char *
-routename6(struct sockaddr_in6 *sa6)
+routename6(struct netstat_parameters *params, struct sockaddr_in6 *sa6)
 {
 	static char line[MAXHOSTNAMELEN];
 	int flag = NI_WITHSCOPEID;
@@ -718,7 +740,7 @@ routename6(struct sockaddr_in6 *sa6)
 	sa6_local.sin6_addr = sa6->sin6_addr;
 	sa6_local.sin6_scope_id = sa6->sin6_scope_id;
 
-	if (nflag)
+	if (params->nflag)
 		flag |= NI_NUMERICHOST;
 
 	getnameinfo((struct sockaddr *)&sa6_local, sa6_local.sin6_len,
@@ -728,16 +750,12 @@ routename6(struct sockaddr_in6 *sa6)
 }
 #endif /*INET6*/
 
-/*
- * Print routing statistics
- */
-void
-rt_stats(void)
+static void
+rt_stats_compat(struct netstat_parameters *params)
 {
-	struct rtstat rtstat;
-	int rttrash;
 	int mib[6];
 	size_t len;
+	struct rtstat rtstat;
 
 	mib[0] = CTL_NET;
 	mib[1] = AF_ROUTE;
@@ -748,7 +766,64 @@ rt_stats(void)
 	len = sizeof(struct rtstat);
 	if (sysctl(mib, 6, &rtstat, &len, 0, 0) == -1)
 		return;
-		
+#define	p(f, m) if (rtstat.f || params->sflag <= 1) \
+	printf(m, rtstat.f, plural(rtstat.f))
+
+	p(rts_badredirect, "\t%d bad routing redirect%s\n");
+	p(rts_dynamic, "\t%d dynamically created route%s\n");
+	p(rts_newgateway, "\t%d new gateway%s due to redirects\n");
+	p(rts_unreach, "\t%d destination%s found unreachable\n");
+	p(rts_wildcard, "\t%d use%s of a wildcard route\n");
+	p(rts_badrtgwroute, "\t%d lookup%s returned indirect "
+	    "routes pointing to indirect gateway route\n");
+
+#undef p
+}
+
+/*
+ * Print routing statistics
+ */
+void
+rt_stats(struct netstat_parameters *params)
+{
+	int rttrash;
+	int mib[6];
+	size_t len;
+	u_int pcbcount;
+
+	printf("routing:\n");
+
+#ifdef NET_RT_STAT_64
+	struct rtstat_64 rtstat;
+
+	mib[0] = CTL_NET;
+	mib[1] = AF_ROUTE;
+	mib[2] = 0;
+	mib[3] = 0;
+	mib[4] = NET_RT_STAT_64;
+	mib[5] = 0;
+	len = sizeof(struct rtstat_64);
+
+	if (sysctl(mib, 6, &rtstat, &len, 0, 0) == -1) {
+		rt_stats_compat(params);
+	} else {
+#define	p(f, m) if (rtstat.f || params->sflag <= 1) \
+printf(m, rtstat.f, plural(rtstat.f))
+
+		p(rts_badredirect, "\t%llu bad routing redirect%s\n");
+		p(rts_dynamic, "\t%llu dynamically created route%s\n");
+		p(rts_newgateway, "\t%llu new gateway%s due to redirects\n");
+		p(rts_unreach, "\t%llu destination%s found unreachable\n");
+		p(rts_wildcard, "\t%llu use%s of a wildcard route\n");
+		p(rts_badrtgwroute, "\t%llu lookup%s returned indirect "
+		  "routes pointing to indirect gateway route\n");
+
+#undef p
+	}
+#else /* NET_RT_STAT_64 */
+	rt_stats_compat(params);
+#endif /* NET_RT_STAT_64 */
+
 	mib[0] = CTL_NET;
 	mib[1] = AF_ROUTE;
 	mib[2] = 0;
@@ -759,23 +834,17 @@ rt_stats(void)
 	if (sysctl(mib, 6, &rttrash, &len, 0, 0) == -1)
 		return;
 
-	printf("routing:\n");
-
-#define	p(f, m) if (rtstat.f || sflag <= 1) \
-	printf(m, rtstat.f, plural(rtstat.f))
-
-	p(rts_badredirect, "\t%u bad routing redirect%s\n");
-	p(rts_dynamic, "\t%u dynamically created route%s\n");
-	p(rts_newgateway, "\t%u new gateway%s due to redirects\n");
-	p(rts_unreach, "\t%u destination%s found unreachable\n");
-	p(rts_wildcard, "\t%u use%s of a wildcard route\n");
-	p(rts_badrtgwroute, "\t%u lookup%s returned indirect "
-	    "routes pointing to indirect gateway route\n");
-#undef p
-
-	if (rttrash || sflag <= 1)
+	if (rttrash || params->sflag <= 1)
 		printf("\t%u route%s not in table but not freed\n",
 		    rttrash, plural(rttrash));
+
+	len = sizeof(pcbcount);
+	if (sysctlbyname("net.route.pcbcount", &pcbcount, &len, 0, 0) == -1)
+		return;
+
+	if (pcbcount != 0 || params->sflag <= 1 ) {
+		printf("\t%u open routing socket%s\n", pcbcount, plural(pcbcount));
+	}
 }
 
 void
@@ -795,4 +864,144 @@ upHex(char *p0)
 			*p += ('A' - 'a');
 			break;
 		}
+}
+
+int
+rtsock_pcblist(struct netstat_parameters *params, uint32_t proto, char *name, int af)
+{
+	int error = 0;
+
+	printf("Active routing sockets\n");
+
+#ifdef XSO_ROUTEPCB
+	char *buf = NULL, *next;
+	size_t len;
+	struct xrtsockgen *xrg, *oxrg;
+	struct xgen_n *xgn;
+	struct xrtsockpcb *xrp = NULL;
+	struct xsocket_n *so = NULL;
+	struct xsockbuf_n *so_rcv = NULL;
+	struct xsockbuf_n *so_snd = NULL;
+	struct xsockstat_n *so_stat = NULL;
+	const char *mibvar = "net.route.pcblist";
+	int which = 0;
+	int first = 1;
+
+	len = 0;
+	if (sysctlbyname(mibvar, 0, &len, 0, 0) < 0) {
+		warn("sysctl: %s for len", mibvar);
+		return -1;
+	}
+	if ((buf = malloc(len)) == 0) {
+		warn("malloc %lu bytes", (u_long)len);
+		return -1;
+	}
+	if (sysctlbyname(mibvar, buf, &len, 0, 0) < 0) {
+		warn("sysctl: %s for buf len %zd", mibvar, len);
+		free(buf);
+		return -1;
+	}
+
+	oxrg = xrg = (struct xrtsockgen *)buf;
+	xgn = (struct xgen_n*)buf;
+
+	for (next = buf + ROUNDUP64(xgn->xgn_len); next < buf + len; next += ROUNDUP64(xgn->xgn_len)) {
+		xgn = (struct xgen_n*)next;
+
+		if (xgn->xgn_len <= sizeof(struct xgen_n))
+			break;
+		if ((which & xgn->xgn_kind) == 0) {
+			which |= xgn->xgn_kind;
+			switch (xgn->xgn_kind) {
+				case XSO_SOCKET:
+					so = (struct xsocket_n *)xgn;
+					break;
+				case XSO_RCVBUF:
+					so_rcv = (struct xsockbuf_n *)xgn;
+					break;
+				case XSO_SNDBUF:
+					so_snd = (struct xsockbuf_n *)xgn;
+					break;
+				case XSO_STATS:
+					so_stat = (struct xsockstat_n *)xgn;
+					break;
+				case XSO_ROUTEPCB:
+					xrp = (struct xrtsockpcb *)xgn;
+					break;
+				default:
+					/* It's OK to have some extra bytes at the end */
+					if (which != 0 && params->vflag > 2) {
+						printf("unexpected kind %d which 0x%x\n", xgn->xgn_kind, which);
+					}
+					break;
+			}
+		}
+		if (first) {
+			printf("%-6.6s %-6.6s %-6.6s ",
+				   "Proto", "Recv-Q", "Send-Q");
+			if (params->lflag) {
+				printf("%-40.40s %-40.40s ",
+					   "Local Address", "Foreign Address");
+			} else {
+				printf("%-18.18s %-18.18s ",
+					   "Local Address", "Foreign Address");
+			}
+			print_socket_stats_format(params);
+
+			printf("\n");
+			first = 0;
+		}
+		if (which == ALL_XGN_KIND_ROUTEPCB) {
+			which = 0;
+			char buffer[10];
+
+			if (xrp->xrp_laddr.sa_family == AF_INET) {
+				snprintf(buffer, sizeof(buffer), "%s", "inet");
+			} else if (xrp->xrp_laddr.sa_family == AF_INET6) {
+				snprintf(buffer, sizeof(buffer), "%s", "inet6");
+			} else if (xrp->xrp_laddr.sa_family == AF_UNSPEC) {
+				snprintf(buffer, sizeof(buffer), "%s", "unspec");
+			} else {
+				snprintf(buffer, sizeof(buffer), "%d", xrp->xrp_laddr.sa_family);
+			}
+			printf("%-6.6s %6u %6u ", buffer, so_rcv->sb_cc, so_snd->sb_cc);
+
+#define SIN(x) ((struct sockaddr_in *)(x))
+#define SIN6(x) ((struct sockaddr_in6 *)(x))
+			if (xrp->xrp_laddr.sa_family == AF_INET) {
+				in_addr_print(params, &SIN(&xrp->xrp_laddr)->sin_addr);
+			} else if (xrp->xrp_laddr.sa_family == AF_INET6) {
+				in6_addr_print(params, &SIN6(&xrp->xrp_laddr)->sin6_addr);
+			} else {
+				if (params->lflag) {
+					printf("%-40.40s ",
+						   "");
+				} else {
+					printf("%-18.18s ",
+						   "");
+				}
+			}
+
+			if (xrp->xrp_faddr.sa_family == AF_INET) {
+				in_addr_print(params, &SIN(&xrp->xrp_faddr)->sin_addr);
+			} else if (xrp->xrp_faddr.sa_family == AF_INET6) {
+				in6_addr_print(params, &SIN6(&xrp->xrp_faddr)->sin6_addr);
+			} else {
+				if (params->lflag) {
+					printf("%-40.40s ",
+						   "");
+				} else {
+					printf("%-18.18s ",
+						   "");
+				}
+			}
+#undef SIN
+#undef SIN6
+			print_socket_stats_data(params, so, so_rcv, so_snd, so_stat);
+			printf("\n");
+		}
+	}
+	free(buf);
+#endif /* XSO_ROUTEPCB */
+	return error;
 }

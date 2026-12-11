@@ -65,6 +65,8 @@
 
 #include <net/route.h>
 #include <net/if_arp.h>
+#include <net/if_mib.h>
+#include <net/if_var_private.h>
 #include <net/net_perf.h>
 #include <netinet/in.h>
 #include <netinet/in_systm.h>
@@ -90,6 +92,8 @@
 #include <err.h>
 #include <errno.h>
 #include <netdb.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -101,14 +105,16 @@
 #include <TargetConditionals.h>
 #endif
 
+#include "network_cmds_lib.h"
+
 #define ROUNDUP64(a) \
 	((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint64_t) - 1))) : sizeof(uint64_t))
 #define ADVANCE64(x, n) (((char *)x) += ROUNDUP64(n))
 
-char	*inetname (struct in_addr *);
-void	inetprint (struct in_addr *, int, char *, int);
+char	*inetname (struct netstat_parameters *, struct in_addr *);
+void	inetprint (struct netstat_parameters *, struct in_addr *, int, char *, int);
 #ifdef INET6
-extern void	inet6print (struct in6_addr *, int, char *, int);
+extern void	inet6print (struct netstat_parameters *, struct in6_addr *, int, char *, int);
 static int udp_done, tcp_done;
 extern int mptcp_done;
 #endif /* INET6 */
@@ -183,29 +189,28 @@ _serv_cache_getservbyport(int port, char *proto)
 }
 
 #endif /* SRVCACHE */
-	
+
 /*
  * Print a summary of connections related to an Internet
  * protocol.  For TCP, also give state of connection.
- * Listening processes (aflag) are suppressed unless the
+ * Listening processes (params->aflag) are suppressed unless the
  * -a (all) flag is specified.
  */
 
 struct xgen_n {
-	u_int32_t	xgn_len;			/* length of this structure */
-	u_int32_t	xgn_kind;		/* number of PCBs at this time */
+	u_int32_t	xgn_len;	/* length of this structure */
+	u_int32_t	xgn_kind;	/* type of structure */
 };
 
 #define ALL_XGN_KIND_INP (XSO_SOCKET | XSO_RCVBUF | XSO_SNDBUF | XSO_STATS | XSO_INPCB)
 #define ALL_XGN_KIND_TCP (ALL_XGN_KIND_INP | XSO_TCPCB)
 
-void
-protopr(uint32_t proto,		/* for sysctl version we pass proto # */
-		char *name, int af)
+int
+protopr(struct netstat_parameters *params, uint32_t proto, char *name, int af)
 {
 	int istcp;
 	static int first = 1;
-	char *buf, *next;
+	char *buf = NULL, *next;
 	const char *mibvar;
 	struct xinpgen *xig, *oxig;
 	struct xgen_n *xgn;
@@ -217,13 +222,14 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 	struct xsockbuf_n *so_snd = NULL;
 	struct xsockstat_n *so_stat = NULL;
 	int which = 0;
+	int retval = 0;
 
 	istcp = 0;
 	switch (proto) {
 		case IPPROTO_TCP:
 #ifdef INET6
 			if (tcp_done != 0)
-				return;
+				goto done;
 			else
 				tcp_done = 1;
 #endif
@@ -233,7 +239,7 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 		case IPPROTO_UDP:
 #ifdef INET6
 			if (udp_done != 0)
-				return;
+				goto done;
 			else
 				udp_done = 1;
 #endif
@@ -248,32 +254,34 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 	}
 	len = 0;
 	if (sysctlbyname(mibvar, 0, &len, 0, 0) < 0) {
-		if (errno != ENOENT)
+		if (errno != ENOENT) {
 			warn("sysctl: %s", mibvar);
-		return;
-	}        
+			retval = -1;
+		}
+		goto done;
+	}
 	if ((buf = malloc(len)) == 0) {
 		warn("malloc %lu bytes", (u_long)len);
-		return;
+		retval = -1;
+		goto done;
 	}
 	if (sysctlbyname(mibvar, buf, &len, 0, 0) < 0) {
 		warn("sysctl: %s", mibvar);
-		free(buf);
-		return;
+		retval = -1;
+		goto done;
 	}
-	
+
 	/*
 	 * Bail-out to avoid logic error in the loop below when
 	 * there is in fact no more control block to process
 	 */
 	if (len <= sizeof(struct xinpgen)) {
-		free(buf);
-		return;
+		retval = -1;
+		goto done;
 	}
-	
+
 	oxig = xig = (struct xinpgen *)buf;
 	for (next = buf + ROUNDUP64(xig->xig_len); next < buf + len; next += ROUNDUP64(xgn->xgn_len)) {
-		
 		xgn = (struct xgen_n*)next;
 		if (xgn->xgn_len <= sizeof(struct xinpgen))
 			break;
@@ -300,12 +308,11 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 					tp = (struct xtcpcb_n *)xgn;
 					break;
 				default:
-					printf("unexpected kind %d\n", xgn->xgn_kind);
+					if (params->vflag > 2) {
+						printf("unexpected kind %d\n", xgn->xgn_kind);
+					}
 					break;
-			} 		
-		} else {
-			if (vflag)
-        	        	printf("got %d twice\n", xgn->xgn_kind);
+			}
 		}
 		
 		if ((istcp && which != ALL_XGN_KIND_TCP) || (!istcp && which != ALL_XGN_KIND_INP))
@@ -326,10 +333,10 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 #endif /* INET6 */
 		    || (af == AF_UNSPEC && ((inp->inp_vflag & INP_IPV4) == 0
 #ifdef INET6
-									&& (inp->inp_vflag &
-										INP_IPV6) == 0
+					    && (inp->inp_vflag &
+						INP_IPV6) == 0
 #endif /* INET6 */
-									))
+					    ))
 		    )
 			continue;
 		
@@ -338,58 +345,67 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 		 * server sockey but just rather the socket has been bound.
 		 * That why many UDP sockets were not displayed in the original code.
 		 */
-		if (!aflag && istcp && tp->t_state <= TCPS_LISTEN)
+		if (!params->aflag && istcp && tp->t_state <= TCPS_LISTEN)
 			continue;
 		
-		if (Lflag && !so->so_qlimit)
+		if (params->Lflag && !so->so_qlimit)
 			continue;
 		
 		if (first) {
-			if (!Lflag) {
+			if (!params->Lflag) {
 				printf("Active Internet connections");
-				if (aflag)
+				if (params->aflag)
 					printf(" (including servers)");
 			} else
 				printf(
-					   "Current listen queue sizes (qlen/incqlen/maxqlen)");
+				       "Current listen queue sizes (qlen/incqlen/maxqlen)");
 			putchar('\n');
-			if (Aflag) {
+			if (params->Aflag) {
 				printf("%-16.16s ", "Socket");
 				printf("%-9.9s", "Flowhash");
 			}
-			if (Lflag)
-				printf("%-14.14s %-22.22s\n",
-					   "Listen", "Local Address");
-			else {
-				printf((Aflag && !Wflag) ?
-					   "%-5.5s %-6.6s %-6.6s  %-18.18s %-18.18s %-11.11s" :
-					   "%-5.5s %-6.6s %-6.6s  %-22.22s %-22.22s %-11.11s",
-					   "Proto", "Recv-Q", "Send-Q",
-					   "Local Address", "Foreign Address",
-					   "(state)");
-				if (bflag > 0)
-					printf(" %10.10s %10.10s", "rxbytes", "txbytes");
-				if (prioflag >= 0)
-					printf(" %7.7s[%1d] %7.7s[%1d]", "rxbytes", prioflag, "txbytes", prioflag);
-				if (vflag > 0)
-					printf(" %6.6s %6.6s %6.6s %6.6s %6s %10s",
-					       "rhiwat", "shiwat", "pid", "epid", "state", "options");
+			if (params->Lflag) {
+				if (!params->lflag) {
+					printf("%-14.14s %-39.39s\n",
+					       "Listen", "Local Address");
+				} else {
+					printf("%-14.14s %-22.22s\n",
+					       "Listen", "Local Address");
+				}
+			} else {
+				printf("%-5.5s %-6.6s %-6.6s  ",
+				       "Proto", "Recv-Q", "Send-Q");
+				if (!params->lflag) {
+					printf("%-45.45s %-45.45s ",
+					       "Local Address", "Foreign Address");
+				} else if (params->Aflag) {
+					printf("%-18.18s %-18.18s ",
+					       "Local Address", "Foreign Address");
+				} else {
+					printf("%-22.22s %-22.22s ",
+					       "Local Address", "Foreign Address");
+				}
+				printf("%-11.11s",
+				       "(state)");
+
+				print_socket_stats_format(params);
+
 				printf("\n");
 			}
 			first = 0;
 		}
-		if (Aflag) {
+		if (params->Aflag) {
 			if (istcp)
 				printf("%16lx ", (u_long)inp->inp_ppcb);
 			else
 				printf("%16lx ", (u_long)so->so_pcb);
 			printf("%8x ", inp->inp_flowhash);
 		}
-		if (Lflag) {
+		if (params->Lflag) {
 			char buf[15];
 			
 			snprintf(buf, 15, "%d/%d/%d", so->so_qlen,
-					 so->so_incqlen, so->so_qlimit);
+				 so->so_incqlen, so->so_qlimit);
 			printf("%-14.14s ", buf);
 		}
 		else {
@@ -408,63 +424,63 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 			       so_rcv->sb_cc,
 			       so_snd->sb_cc);
 		}
-		if (nflag) {
+		if (params->nflag) {
 			if (inp->inp_vflag & INP_IPV4) {
-				inetprint(&inp->inp_laddr, (int)inp->inp_lport,
-						  name, 1);
-				if (!Lflag)
-					inetprint(&inp->inp_faddr,
-							  (int)inp->inp_fport, name, 1);
+				inetprint(params, &inp->inp_laddr, (int)inp->inp_lport,
+					  name, 1);
+				if (!params->Lflag)
+					inetprint(params, &inp->inp_faddr,
+						  (int)inp->inp_fport, name, 1);
 			}
 #ifdef INET6
 			else if (inp->inp_vflag & INP_IPV6) {
-				inet6print(&inp->in6p_laddr,
-						   (int)inp->inp_lport, name, 1);
-				if (!Lflag)
-					inet6print(&inp->in6p_faddr,
-							   (int)inp->inp_fport, name, 1);
+				inet6print(params, &inp->in6p_laddr,
+					   (int)inp->inp_lport, name, 1);
+				if (!params->Lflag)
+					inet6print(params, &inp->in6p_faddr,
+						   (int)inp->inp_fport, name, 1);
 			} /* else nothing printed now */
 #endif /* INET6 */
 		} else if (inp->inp_flags & INP_ANONPORT) {
 			if (inp->inp_vflag & INP_IPV4) {
-				inetprint(&inp->inp_laddr, (int)inp->inp_lport,
-						  name, 1);
-				if (!Lflag)
-					inetprint(&inp->inp_faddr,
-							  (int)inp->inp_fport, name, 0);
+				inetprint(params, &inp->inp_laddr, (int)inp->inp_lport,
+					  name, 1);
+				if (!params->Lflag)
+					inetprint(params, &inp->inp_faddr,
+						  (int)inp->inp_fport, name, 0);
 			}
 #ifdef INET6
 			else if (inp->inp_vflag & INP_IPV6) {
-				inet6print(&inp->in6p_laddr,
-						   (int)inp->inp_lport, name, 1);
-				if (!Lflag)
-					inet6print(&inp->in6p_faddr,
-							   (int)inp->inp_fport, name, 0);
+				inet6print(params, &inp->in6p_laddr,
+					   (int)inp->inp_lport, name, 1);
+				if (!params->Lflag)
+					inet6print(params, &inp->in6p_faddr,
+						   (int)inp->inp_fport, name, 0);
 			} /* else nothing printed now */
 #endif /* INET6 */
 		} else {
 			if (inp->inp_vflag & INP_IPV4) {
-				inetprint(&inp->inp_laddr, (int)inp->inp_lport,
-						  name, 0);
-				if (!Lflag)
-					inetprint(&inp->inp_faddr,
-							  (int)inp->inp_fport, name,
-							  inp->inp_lport !=
-							  inp->inp_fport);
+				inetprint(params, &inp->inp_laddr, (int)inp->inp_lport,
+					  name, 0);
+				if (!params->Lflag)
+					inetprint(params, &inp->inp_faddr,
+						  (int)inp->inp_fport, name,
+						  inp->inp_lport !=
+						  inp->inp_fport);
 			}
 #ifdef INET6
 			else if (inp->inp_vflag & INP_IPV6) {
-				inet6print(&inp->in6p_laddr,
-						   (int)inp->inp_lport, name, 0);
-				if (!Lflag)
-					inet6print(&inp->in6p_faddr,
-							   (int)inp->inp_fport, name,
-							   inp->inp_lport !=
-							   inp->inp_fport);
+				inet6print(params, &inp->in6p_laddr,
+					   (int)inp->inp_lport, name, 0);
+				if (!params->Lflag)
+					inet6print(params, &inp->in6p_faddr,
+						   (int)inp->inp_fport, name,
+						   inp->inp_lport !=
+						   inp->inp_fport);
 			} /* else nothing printed now */
 #endif /* INET6 */
 		}
-		if (istcp && !Lflag) {
+		if (istcp && !params->Lflag) {
 			if (tp->t_state < 0 || tp->t_state >= TCP_NSTATES)
 				printf("%-11d", tp->t_state);
 			else {
@@ -473,32 +489,9 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 		}
 		if (!istcp)
 			printf("%-11s", "           ");
-		if (bflag > 0) {
-			int i;
-			u_int64_t rxbytes = 0;
-			u_int64_t txbytes = 0;
-			
-			for (i = 0; i < SO_TC_STATS_MAX; i++) {
-				rxbytes += so_stat->xst_tc_stats[i].rxbytes;
-				txbytes += so_stat->xst_tc_stats[i].txbytes;
-			}
-			
-			printf(" %10llu %10llu", rxbytes, txbytes);
-		}
-		if (prioflag >= 0) {
-			printf(" %10llu %10llu", 
-				   prioflag < SO_TC_STATS_MAX ? so_stat->xst_tc_stats[prioflag].rxbytes : 0, 
-				   prioflag < SO_TC_STATS_MAX ? so_stat->xst_tc_stats[prioflag].txbytes : 0);
-		}
-		if (vflag > 0) {
-			printf(" %6u %6u %6u %6u 0x%04x 0x%08x",
-			       so_rcv->sb_hiwat,
-			       so_snd->sb_hiwat,
-			       so->so_last_pid,
-			       so->so_e_pid,
-			       so->so_state,
-			       so->so_options);
-		}
+
+		print_socket_stats_data(params, so, so_rcv, so_snd, so_stat);
+
 		putchar('\n');
 	}
 	if (xig != oxig && xig->xig_gen != oxig->xig_gen) {
@@ -513,57 +506,63 @@ protopr(uint32_t proto,		/* for sysctl version we pass proto # */
 			       name);
 		}
 	}
+done:
 	free(buf);
+
+	return retval;
 }
 
 /*
  * Dump TCP statistics structure.
  */
-void
-tcp_stats(uint32_t off , char *name, int af)
+int
+tcp_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct tcpstat ptcpstat;
 	struct tcpstat tcpstat;
 	size_t len = sizeof tcpstat;
 	static uint32_t r_swcsum, pr_swcsum;
 	static uint32_t t_swcsum, pt_swcsum;
+	u_int pcbcount;
 
 	if (sysctlbyname("net.inet.tcp.stats", &tcpstat, &len, 0, 0) < 0) {
 		warn("sysctl: net.inet.tcp.stats");
-		return;
+		return -1;
 	}
 
 #ifdef INET6
-	if (tcp_done != 0 && interval == 0)
-		return;
+	if (tcp_done != 0 && params->interval == 0)
+		return 0;
 	else
 		tcp_done = 1;
 #endif
 
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf ("%s:\n", name);
 
 #define	TCPDIFF(f) (tcpstat.f - ptcpstat.f)
-#define	p(f, m) if (TCPDIFF(f) || sflag <= 1) \
-    printf(m, TCPDIFF(f), plural(TCPDIFF(f)))
-#define	p1a(f, m) if (TCPDIFF(f) || sflag <= 1) \
-    printf(m, TCPDIFF(f))
-#define	p2(f1, f2, m) if (TCPDIFF(f1) || TCPDIFF(f2) || sflag <= 1) \
-    printf(m, TCPDIFF(f1), plural(TCPDIFF(f1)), TCPDIFF(f2), plural(TCPDIFF(f2)))
-#define	p2a(f1, f2, m) if (TCPDIFF(f1) || TCPDIFF(f2) || sflag <= 1) \
-    printf(m, TCPDIFF(f1), plural(TCPDIFF(f1)), TCPDIFF(f2))
-#define	p3(f, m) if (TCPDIFF(f) || sflag <= 1) \
-    printf(m, TCPDIFF(f), plurales(TCPDIFF(f)))
+#define	p(f, m) if (TCPDIFF(f) || params->sflag <= 1) \
+printf(m, TCPDIFF(f), plural(TCPDIFF(f)))
+#define	p1a(f, m) if (TCPDIFF(f) || params->sflag <= 1) \
+printf(m, TCPDIFF(f))
+#define	p2(f1, f2, m) if (TCPDIFF(f1) || TCPDIFF(f2) || params->sflag <= 1) \
+printf(m, TCPDIFF(f1), plural(TCPDIFF(f1)), TCPDIFF(f2), plural(TCPDIFF(f2)))
+#define	p2a(f1, f2, m) if (TCPDIFF(f1) || TCPDIFF(f2) || params->sflag <= 1) \
+printf(m, TCPDIFF(f1), plural(TCPDIFF(f1)), TCPDIFF(f2))
+#define	p3(f, m) if (TCPDIFF(f) || params->sflag <= 1) \
+printf(m, TCPDIFF(f), plurales(TCPDIFF(f)))
+#define	py(f, m) if (TCPDIFF(f) || params->sflag <= 1) \
+printf(m, TCPDIFF(f), TCPDIFF(f) != 1 ? "ies" : "y")
 
 	p(tcps_sndtotal, "\t%u packet%s sent\n");
 	p2(tcps_sndpack,tcps_sndbyte,
-		"\t\t%u data packet%s (%u byte%s)\n");
+	   "\t\t%u data packet%s (%u byte%s)\n");
 	p2(tcps_sndrexmitpack, tcps_sndrexmitbyte,
-		"\t\t%u data packet%s (%u byte%s) retransmitted\n");
+	   "\t\t%u data packet%s (%u byte%s) retransmitted\n");
 	p(tcps_mturesent, "\t\t%u resend%s initiated by MTU discovery\n");
 	p2a(tcps_sndacks, tcps_delack,
-		"\t\t%u ack-only packet%s (%u delayed)\n");
+	    "\t\t%u ack-only packet%s (%u delayed)\n");
 	p(tcps_sndurg, "\t\t%u URG only packet%s\n");
 	p(tcps_sndprobe, "\t\t%u window probe packet%s\n");
 	p(tcps_sndwinup, "\t\t%u window update packet%s\n");
@@ -571,31 +570,32 @@ tcp_stats(uint32_t off , char *name, int af)
 	p(tcps_fcholdpacket, "\t\t%u data packet%s sent after flow control\n");
 	p(tcps_synchallenge, "\t\t%u challenge ACK%s sent due to unexpected SYN\n");
 	p(tcps_rstchallenge, "\t\t%u challenge ACK%s sent due to unexpected RST\n");
+	p(tcps_minmssdrops, "\t\t%u challenge ACK%s sent due to unexpected RST\n");
 	t_swcsum = tcpstat.tcps_snd_swcsum + tcpstat.tcps_snd6_swcsum;
-	if ((t_swcsum - pt_swcsum) || sflag <= 1)
-        printf("\t\t%u checksummed in software\n", (t_swcsum - pt_swcsum));
+	if ((t_swcsum - pt_swcsum) || params->sflag <= 1)
+		printf("\t\t%u checksummed in software\n", (t_swcsum - pt_swcsum));
 	p2(tcps_snd_swcsum, tcps_snd_swcsum_bytes,
-	    "\t\t\t%u segment%s (%u byte%s) over IPv4\n");
+	   "\t\t\t%u segment%s (%u byte%s) over IPv4\n");
 #if INET6
 	p2(tcps_snd6_swcsum, tcps_snd6_swcsum_bytes,
-	    "\t\t\t%u segment%s (%u byte%s) over IPv6\n");
+	   "\t\t\t%u segment%s (%u byte%s) over IPv6\n");
 #endif /* INET6 */
 	p(tcps_rcvtotal, "\t%u packet%s received\n");
 	p2(tcps_rcvackpack, tcps_rcvackbyte, "\t\t%u ack%s (for %u byte%s)\n");
 	p(tcps_rcvdupack, "\t\t%u duplicate ack%s\n");
 	p(tcps_rcvacktoomuch, "\t\t%u ack%s for unsent data\n");
 	p2(tcps_rcvpack, tcps_rcvbyte,
-		"\t\t%u packet%s (%u byte%s) received in-sequence\n");
+	   "\t\t%u packet%s (%u byte%s) received in-sequence\n");
 	p2(tcps_rcvduppack, tcps_rcvdupbyte,
-		"\t\t%u completely duplicate packet%s (%u byte%s)\n");
+	   "\t\t%u completely duplicate packet%s (%u byte%s)\n");
 	p(tcps_pawsdrop, "\t\t%u old duplicate packet%s\n");
 	p(tcps_rcvmemdrop, "\t\t%u received packet%s dropped due to low memory\n");
 	p2(tcps_rcvpartduppack, tcps_rcvpartdupbyte,
-		"\t\t%u packet%s with some dup. data (%u byte%s duped)\n");
+	   "\t\t%u packet%s with some dup. data (%u byte%s duped)\n");
 	p2(tcps_rcvoopack, tcps_rcvoobyte,
-		"\t\t%u out-of-order packet%s (%u byte%s)\n");
+	   "\t\t%u out-of-order packet%s (%u byte%s)\n");
 	p2(tcps_rcvpackafterwin, tcps_rcvbyteafterwin,
-		"\t\t%u packet%s (%u byte%s) of data after window\n");
+	   "\t\t%u packet%s (%u byte%s) of data after window\n");
 	p(tcps_rcvwinprobe, "\t\t%u window probe%s\n");
 	p(tcps_rcvwinupd, "\t\t%u window update packet%s\n");
 	p(tcps_recovered_pkts, "\t\t%u packet%s recovered after loss\n");
@@ -603,14 +603,14 @@ tcp_stats(uint32_t off , char *name, int af)
 	p(tcps_badrst, "\t\t%u bad reset%s\n");
 	p(tcps_rcvbadsum, "\t\t%u discarded for bad checksum%s\n");
 	r_swcsum = tcpstat.tcps_rcv_swcsum + tcpstat.tcps_rcv6_swcsum;
-	if ((r_swcsum - pr_swcsum) || sflag <= 1)
-        printf("\t\t%u checksummed in software\n",
-               (r_swcsum - pr_swcsum));
+	if ((r_swcsum - pr_swcsum) || params->sflag <= 1)
+		printf("\t\t%u checksummed in software\n",
+		       (r_swcsum - pr_swcsum));
 	p2(tcps_rcv_swcsum, tcps_rcv_swcsum_bytes,
-	    "\t\t\t%u segment%s (%u byte%s) over IPv4\n");
+	   "\t\t\t%u segment%s (%u byte%s) over IPv4\n");
 #if INET6
 	p2(tcps_rcv6_swcsum, tcps_rcv6_swcsum_bytes,
-	    "\t\t\t%u segment%s (%u byte%s) over IPv6\n");
+	   "\t\t\t%u segment%s (%u byte%s) over IPv6\n");
 #endif /* INET6 */
 	p(tcps_rcvbadoff, "\t\t%u discarded for bad header offset field%s\n");
 	p1a(tcps_rcvshort, "\t\t%u discarded because packet too short\n");
@@ -620,9 +620,9 @@ tcp_stats(uint32_t off , char *name, int af)
 	p(tcps_listendrop, "\t%u listen queue overflow%s\n");
 	p(tcps_connects, "\t%u connection%s established (including accepts)\n");
 	p2(tcps_closed, tcps_drops,
-		"\t%u connection%s closed (including %u drop%s)\n");
+	   "\t%u connection%s closed (including %u drop%s)\n");
 	p(tcps_cachedrtt, "\t\t%u connection%s updated cached RTT on close\n");
-	p(tcps_cachedrttvar, 
+	p(tcps_cachedrttvar,
 	  "\t\t%u connection%s updated cached RTT variance on close\n");
 	p(tcps_cachedssthresh,
 	  "\t\t%u connection%s updated cached ssthresh on close\n");
@@ -633,7 +633,7 @@ tcp_stats(uint32_t off , char *name, int af)
 	  "\t\t%u connection%s initialized ssthresh from route cache\n");
 	p(tcps_conndrops, "\t%u embryonic connection%s dropped\n");
 	p2(tcps_rttupdated, tcps_segstimed,
-		"\t%u segment%s updated rtt (of %u attempt%s)\n");
+	   "\t%u segment%s updated rtt (of %u attempt%s)\n");
 	p(tcps_rexmttimeo, "\t%u retransmit timeout%s\n");
 	p(tcps_timeoutdrop, "\t\t%u connection%s dropped by rexmit timeout\n");
 	p(tcps_rxtfindrop, "\t\t%u connection%s dropped after retransmitting FIN\n");
@@ -648,16 +648,20 @@ tcp_stats(uint32_t off , char *name, int af)
 	p(tcps_preddat, "\t%u correct data packet header prediction%s\n");
 #ifdef TCP_MAX_SACK
 	/* TCP_MAX_SACK indicates the header has the SACK structures */
-	p(tcps_sack_recovery_episode, "\t%u SACK recovery episode%s\n"); 
+	p(tcps_sack_recovery_episode, "\t%u SACK recovery episode%s\n");
 	p(tcps_sack_rexmits,
-		"\t%u segment rexmit%s in SACK recovery episodes\n");
+	  "\t%u segment rexmit%s in SACK recovery episodes\n");
 	p(tcps_sack_rexmit_bytes,
-		"\t%u byte rexmit%s in SACK recovery episodes\n"); 
+	  "\t%u byte rexmit%s in SACK recovery episodes\n");
 	p(tcps_sack_rcv_blocks,
-		"\t%u SACK option%s (SACK blocks) received\n"); 
-	p(tcps_sack_send_blocks, "\t%u SACK option%s (SACK blocks) sent\n"); 
-	p1a(tcps_sack_sboverflow, "\t%u SACK scoreboard overflow\n"); 
+	  "\t%u SACK option%s (SACK blocks) received\n");
+	p(tcps_sack_send_blocks, "\t%u SACK option%s (SACK blocks) sent\n");
+	p1a(tcps_sack_sboverflow, "\t%u SACK scoreboard overflow\n");
 #endif /* TCP_MAX_SACK */
+	p(tcps_rack_rexmits,
+	  "\t%u segment%s retransmitted in RACK recovery episodes\n");
+	p(tcps_rack_recovery_episode, "\t%u RACK recovery episode%s\n");
+	p(tcps_rack_reordering_timeout_recovery_episode, "\t%u RACK recovery episode%s due to reordering timeout\n");
 	p(tcps_limited_txt, "\t%u limited transmit%s done\n");
 	p(tcps_early_rexmt, "\t%u early retransmit%s done\n");
 	p(tcps_sack_ackadv, "\t%u time%s cumulative ack advanced along with SACK\n");
@@ -688,23 +692,25 @@ tcp_stats(uint32_t off , char *name, int af)
 	p(tcps_ecn_fallback_ce, "\t\t%u connection%s fell back to non-ECN due to excessive CE-markings\n");
 	p(tcps_ecn_fallback_droprst, "\t\t%u connection%s fell back caused by connection drop due to RST\n");
 	p(tcps_ecn_fallback_droprxmt, "\t\t%u connection%s fell back due to drop after multiple retransmits \n");
-	p(tcps_ecn_fallback_synrst, "\t\t%u connection%s fell back due to RST after SYN\n");
+
+	p(tcps_ecn_ace_syn_not_ect, "\t\t%u time%s received AccECN SYN packet with Not-ECT\n");
+	p(tcps_ecn_ace_syn_ect1, "\t\t%u time%s received AccECN SYN packet with ECT1\n");
+	p(tcps_ecn_ace_syn_ect0, "\t\t%u time%s received AccECN SYN packet with ECT0\n");
+	p(tcps_ecn_ace_syn_ce, "\t\t%u time%s received AccECN SYN packet with CE\n");
+	p(tcps_ecn_ace_recv_ce, "\t\t%u time%s CE received in ACE field\n");
 
 	p(tcps_detect_reordering, "\t%u time%s packet reordering was detected on a connection\n");
 	p(tcps_reordered_pkts, "\t\t%u time%s transmitted packets were reordered\n");
 	p(tcps_delay_recovery, "\t\t%u time%s fast recovery was delayed to handle reordering\n");
 	p(tcps_avoid_rxmt, "\t\t%u time%s retransmission was avoided by delaying recovery\n");
-	p(tcps_unnecessary_rxmt, "\t\t%u retransmission%s not needed \n");
 	p(tcps_tailloss_rto, "\t%u retransmission%s due to tail loss\n");
 	p(tcps_dsack_sent, "\t%u time%s DSACK option was sent\n");
 	p(tcps_dsack_recvd, "\t\t%u time%s DSACK option was received\n");
-	p(tcps_dsack_disable, "\t\t%u time%s DSACK was disabled on a connection\n");
 	p(tcps_dsack_badrexmt, "\t\t%u time%s recovered from bad retransmission using DSACK\n");
 	p(tcps_dsack_ackloss,"\t\t%u time%s ignored DSACK due to ack loss\n");
 	p(tcps_dsack_recvd_old,"\t\t%u time%s ignored old DSACK options\n");
 	p(tcps_pmtudbh_reverted, "\t%u time%s PMTU Blackhole detection, size reverted\n");
 	p(tcps_drop_after_sleep, "\t%u connection%s were dropped after long sleep\n");
-	p(tcps_nostretchack, "\t%u connection%s had stretch ack algorithm disabled\n");
 
 	p(tcps_tfo_cookie_sent,"\t%u time%s a TFO-cookie has been announced\n");
 	p(tcps_tfo_syn_data_rcv,"\t%u SYN%s with data and a valid TFO-cookie have been received\n");
@@ -735,7 +741,20 @@ tcp_stats(uint32_t off , char *name, int af)
 	p(tcps_timer_drift_le_1000_ms,"\t%u timer drift%s less or equal to 1000 ms\n");
 	p(tcps_timer_drift_gt_1000_ms,"\t%u timer drift%s greater than to 1000 ms\n");
 
-	if (interval > 0) {
+	p(tcps_fin_timeout_drops,"\t%u FIN_WAIT timeout drop%s\n");
+
+	p(tcps_sc_dropped,"\t%u time%s could not reply to packet\n");
+	py(tcps_sc_completed,"\t%u successful extraction of entr%s\n");
+	py(tcps_sc_aborted,"\t%u syncache entr%s aborted\n");
+	p(tcps_sc_sendcookie,"\t%u SYN cookie%s sent\n");
+	p(tcps_sc_recvcookie,"\t%u SYN cookie%s received\n");
+
+#if HAS_TCPSTAT_RST_SUPPRESSION
+	p(tcps_rst_dup_suppressed,"\t%llu duplicate RST packet%s for port unreachable suppressed\n");
+	p(tcps_rst_not_suppressed,"\t%llu RST packet%s for port unreachable not suppressed\n");
+#endif /* HAS_TCPSTAT_RST_SUPPRESSION */
+
+	if (params->interval > 0) {
 		bcopy(&tcpstat, &ptcpstat, len);
 		pr_swcsum = r_swcsum;
 		pt_swcsum = t_swcsum;
@@ -747,46 +766,59 @@ tcp_stats(uint32_t off , char *name, int af)
 #undef p2
 #undef p2a
 #undef p3
+#undef py
+
+	len = sizeof(pcbcount);
+	if (sysctlbyname("net.inet.tcp.pcbcount", &pcbcount, &len, 0, 0) == 0) {
+		if (pcbcount != 0 || params->sflag <= 1 ) {
+			printf("\t%u open TCP socket%s\n", pcbcount, plural(pcbcount));
+		}
+	}
+
+	return 0;
 }
 
 /*
  * Dump MPTCP statistics
  */
-void
-mptcp_stats(uint32_t off , char *name, int af)
+int
+mptcp_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct tcpstat ptcpstat;
 	struct tcpstat tcpstat;
 	size_t len = sizeof tcpstat;
+	u_int pcbcount;
 
 	if (sysctlbyname("net.inet.tcp.stats", &tcpstat, &len, 0, 0) < 0) {
 		warn("sysctl: net.inet.tcp.stats");
-		return;
+		return -1;
 	}
 
 #ifdef INET6
-	if (mptcp_done != 0 && interval == 0)
-		return;
+	if (mptcp_done != 0 && params->interval == 0)
+		return 0;
 	else
 		mptcp_done = 1;
 #endif
 
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf ("%s:\n", name);
 
 #define	MPTCPDIFF(f) (tcpstat.f - ptcpstat.f)
-#define	p(f, m) if (MPTCPDIFF(f) || sflag <= 1) \
-    printf(m, MPTCPDIFF(f), plural(MPTCPDIFF(f)))
-#define	p1a(f, m) if (MPTCPDIFF(f) || sflag <= 1) \
-    printf(m, MPTCPDIFF(f))
+#define	p(f, m) if (MPTCPDIFF(f) || params->sflag <= 1) \
+printf(m, MPTCPDIFF(f), plural(MPTCPDIFF(f)))
+#define	p1a(f, m) if (MPTCPDIFF(f) || params->sflag <= 1) \
+printf(m, MPTCPDIFF(f))
 #define	p2(f1, f2, m) if (MPTCPDIFF(f1) || MPTCPDIFF(f2) || sflag <= 1) \
-    printf(m, MPTCPDIFF(f1), plural(MPTCPDIFF(f1)), \
-        MPTCPDIFF(f2), plural(MPTCPDIFF(f2)))
+printf(m, MPTCPDIFF(f1), plural(MPTCPDIFF(f1)), \
+MPTCPDIFF(f2), plural(MPTCPDIFF(f2)))
 #define	p2a(f1, f2, m) if (MPTCPDIFF(f1) || MPTCPDIFF(f2) || sflag <= 1) \
-    printf(m, MPTCPDIFF(f1), plural(MPTCPDIFF(f1)), MPTCPDIFF(f2))
-#define	p3(f, m) if (MPTCPDIFF(f) || sflag <= 1) \
-    printf(m, MPTCPDIFF(f), plurales(MPTCPDIFF(f)))
+printf(m, MPTCPDIFF(f1), plural(MPTCPDIFF(f1)), MPTCPDIFF(f2))
+#define	p3(f, m) if (MPTCPDIFF(f) || params->sflag <= 1) \
+printf(m, MPTCPDIFF(f), plurales(MPTCPDIFF(f)))
+#define	p64(f, m) if (MPTCPDIFF(f) || params->sflag <= 1) \
+printf(m, MPTCPDIFF(f), plural(MPTCPDIFF(f)))
 
 	p(tcps_mp_sndpacks, "\t%u data packet%s sent\n");
 	p(tcps_mp_sndbytes, "\t%u data byte%s sent\n");
@@ -795,22 +827,51 @@ mptcp_stats(uint32_t off , char *name, int af)
 	p(tcps_invalid_mpcap, "\t%u packet%s with an invalid MPCAP option\n");
 	p(tcps_invalid_joins, "\t%u packet%s with an invalid MPJOIN option\n");
 	p(tcps_mpcap_fallback, "\t%u time%s primary subflow fell back to "
-	    "TCP\n");
+	  "TCP\n");
 	p(tcps_join_fallback, "\t%u time%s secondary subflow fell back to "
-	    "TCP\n");
+	  "TCP\n");
 	p(tcps_estab_fallback, "\t%u DSS option drop%s\n");
 	p(tcps_invalid_opt, "\t%u other invalid MPTCP option%s\n");
 	p(tcps_mp_reducedwin, "\t%u time%s the MPTCP subflow window was reduced\n");
 	p(tcps_mp_badcsum, "\t%u bad DSS checksum%s\n");
 	p(tcps_mp_oodata, "\t%u time%s received out of order data \n");
 	p3(tcps_mp_switches, "\t%u subflow switch%s\n");
-	p3(tcps_mp_sel_symtomsd, "\t%u subflow switch%s due to advisory\n");
 	p3(tcps_mp_sel_rtt, "\t%u subflow switch%s due to rtt\n");
 	p3(tcps_mp_sel_rto, "\t%u subflow switch%s due to rto\n");
-	p3(tcps_mp_sel_peer, "\t%u subflow switch%s due to peer\n");
 	p3(tcps_mp_num_probes, "\t%u number of subflow probe%s\n");
 
-	if (interval > 0) {
+	p3(tcps_join_rxmts, "\t%u number of join ack retransmits%s\n");
+	p3(tcps_mptcp_rcvmemdrop, "\t%u MPTCP packet%s dropped for lack of memory\n");
+	p3(tcps_mptcp_rcvduppack, "\t%u MPTCP duplicate-only packet%s received\n");
+	p3(tcps_mptcp_rcvpackafterwin, "\t%u MPTCP packet%s with data after window\n");
+
+	p3(tcps_mptcp_handover_attempt, "\t%u MPTCP attempt%s using handover mode\n");
+	p3(tcps_mptcp_handover_success_wifi, "\t%u successfull handover mode connection%s that started on Wi-Fi\n");
+	p3(tcps_mptcp_handover_success_cell, "\t%u successfull handover mode connection%s that started on cellular\n");
+	p3(tcps_mptcp_fp_handover_success_wifi, "\t%u successfull handover mode connection%s that started on Wi-Fi\n");
+	p3(tcps_mptcp_fp_handover_success_cell, "\t%u successfull handover mode connection%s that started on cellular\n");
+	p64(tcps_mptcp_handover_cell_bytes, "\t%llu byte%s sent on cellular in handover-mode\n");
+	p64(tcps_mptcp_handover_all_bytes, "\t%llu byte%s sent in handover\n");
+
+	p3(tcps_mptcp_handover_attempt, "\t%u MPTCP attempt%s using handover mode\n");
+	p3(tcps_mptcp_handover_success_wifi, "\t%u successfull handover mode connection%s that started on Wi-Fi\n");
+	p3(tcps_mptcp_handover_success_cell, "\t%u successfull handover mode connection%s that started on cellular\n");
+	p3(tcps_mptcp_fp_handover_success_wifi, "\t%u successfull handover mode connection%s that started on Wi-Fi\n");
+	p3(tcps_mptcp_fp_handover_success_cell, "\t%u successfull handover mode connection%s that started on cellular\n");
+	p64(tcps_mptcp_handover_cell_bytes, "\t%llu byte%s sent on cellular in handover mode\n");
+	p64(tcps_mptcp_handover_all_bytes, "\t%llu byte%s sent in handover\n");
+
+	p3(tcps_mptcp_aggregate_attempt, "\t%u MPTCP attempt%s using aggregate mode\n");
+	p3(tcps_mptcp_aggregate_success, "\t%u aggregate mode connection%s that negotiated MPTCP\n");
+	p64(tcps_mptcp_aggregate_cell_bytes, "\t%llu byte%s sent on cellular in aggregate mode\n");
+	p64(tcps_mptcp_aggregate_all_bytes, "\t%llu byte%s sent in aggregate\n");
+
+	p3(tcps_mptcp_back_to_wifi, "\t%u connection%s that moved traffic away from cellular when starting on cellular\n");
+	p3(tcps_mptcp_wifi_proxy, "\t%u new subflow%s that fell back to regular TCP on cellular\n");
+	p3(tcps_mptcp_cell_proxy, "\t%u new subflow%s that fell back to regular TCP on Wi-Fi\n");
+	p3(tcps_mptcp_triggered_cell, "\t%u time%s an MPTCP connection triggered cellular\n");
+
+	if (params->interval > 0) {
 		bcopy(&tcpstat, &ptcpstat, len);
 	}
 
@@ -820,13 +881,23 @@ mptcp_stats(uint32_t off , char *name, int af)
 #undef p2
 #undef p2a
 #undef p3
+#undef p64
+
+	len = sizeof(pcbcount);
+	if (sysctlbyname("net.inet.m[tcp.pcbcount", &pcbcount, &len, 0, 0) == 0) {
+		if (pcbcount != 0 || params->sflag <= 1 ) {
+			printf("\t%u open MPTCP socket%s\n", pcbcount, plural(pcbcount));
+		}
+	}
+
+	return 0;
 }
 
 /*
  * Dump UDP statistics structure.
  */
-void
-udp_stats(uint32_t off , char *name, int af )
+int
+udp_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct udpstat pudpstat;
 	struct udpstat udpstat;
@@ -834,73 +905,83 @@ udp_stats(uint32_t off , char *name, int af )
 	uint32_t delivered;
 	static uint32_t r_swcsum, pr_swcsum;
 	static uint32_t t_swcsum, pt_swcsum;
+	u_int pcbcount;
 
 	if (sysctlbyname("net.inet.udp.stats", &udpstat, &len, 0, 0) < 0) {
 		warn("sysctl: net.inet.udp.stats");
-		return;
+		return -1;
 	}
 
 #ifdef INET6
-	if (udp_done != 0 && interval == 0)
-		return;
+	if (udp_done != 0 && params->interval == 0)
+		return 0;
 	else
 		udp_done = 1;
 #endif
 
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf("%s:\n", name);
 
 #define	UDPDIFF(f) (udpstat.f - pudpstat.f)
-#define	p(f, m) if (UDPDIFF(f) || sflag <= 1) \
-    printf(m, UDPDIFF(f), plural(UDPDIFF(f)))
-#define	p1a(f, m) if (UDPDIFF(f) || sflag <= 1) \
-    printf(m, UDPDIFF(f))
-#define	p2(f1, f2, m) if (UDPDIFF(f1) || UDPDIFF(f2) || sflag <= 1) \
-    printf(m, UDPDIFF(f1), plural(UDPDIFF(f1)), UDPDIFF(f2), plural(UDPDIFF(f2)))
+#define	p(f, m) if (UDPDIFF(f) || params->sflag <= 1) \
+printf(m, UDPDIFF(f), plural(UDPDIFF(f)))
+#define	p1a(f, m) if (UDPDIFF(f) || params->sflag <= 1) \
+printf(m, UDPDIFF(f))
+#define	p2(f1, f2, m) if (UDPDIFF(f1) || UDPDIFF(f2) || params->sflag <= 1) \
+printf(m, UDPDIFF(f1), plural(UDPDIFF(f1)), UDPDIFF(f2), plural(UDPDIFF(f2)))
 	p(udps_ipackets, "\t%u datagram%s received\n");
 	p1a(udps_hdrops, "\t\t%u with incomplete header\n");
 	p1a(udps_badlen, "\t\t%u with bad data length field\n");
 	p1a(udps_badsum, "\t\t%u with bad checksum\n");
 	p1a(udps_nosum, "\t\t%u with no checksum\n");
 	r_swcsum = udpstat.udps_rcv_swcsum + udpstat.udps_rcv6_swcsum;
-	if ((r_swcsum - pr_swcsum) || sflag <= 1)
-        printf("\t\t%u checksummed in software\n", (r_swcsum - pr_swcsum));
+	if ((r_swcsum - pr_swcsum) || params->sflag <= 1)
+		printf("\t\t%u checksummed in software\n", (r_swcsum - pr_swcsum));
 	p2(udps_rcv_swcsum, udps_rcv_swcsum_bytes,
-	    "\t\t\t%u datagram%s (%u byte%s) over IPv4\n");
+	   "\t\t\t%u datagram%s (%u byte%s) over IPv4\n");
 #if INET6
 	p2(udps_rcv6_swcsum, udps_rcv6_swcsum_bytes,
-	    "\t\t\t%u datagram%s (%u byte%s) over IPv6\n");
+	   "\t\t\t%u datagram%s (%u byte%s) over IPv6\n");
 #endif /* INET6 */
 	p1a(udps_noport, "\t\t%u dropped due to no socket\n");
 	p(udps_noportbcast,
-	    "\t\t%u broadcast/multicast datagram%s undelivered\n");
+	  "\t\t%u broadcast/multicast datagram%s undelivered\n");
+#if INET6
+	p(udps_noportmcast,
+	  "\t\t%u IPv6 multicast datagram%s undelivered\n");
+#endif /* INET6 */
 	/* the next statistic is cumulative in udps_noportbcast */
 	p(udps_filtermcast,
-	    "\t\t%u time%s multicast source filter matched\n");
+	  "\t\t%u time%s multicast source filter matched\n");
 	p1a(udps_fullsock, "\t\t%u dropped due to full socket buffers\n");
 	p1a(udpps_pcbhashmiss, "\t\t%u not for hashed pcb\n");
 	delivered = UDPDIFF(udps_ipackets) -
-		    UDPDIFF(udps_hdrops) -
-		    UDPDIFF(udps_badlen) -
-		    UDPDIFF(udps_badsum) -
-		    UDPDIFF(udps_noport) -
-		    UDPDIFF(udps_noportbcast) -
-		    UDPDIFF(udps_fullsock);
-	if (delivered || sflag <= 1)
+	UDPDIFF(udps_hdrops) -
+	UDPDIFF(udps_badlen) -
+	UDPDIFF(udps_badsum) -
+	UDPDIFF(udps_noport) -
+	UDPDIFF(udps_noportbcast) -
+	UDPDIFF(udps_fullsock);
+	if (delivered || params->sflag <= 1)
 		printf("\t\t%u delivered\n", delivered);
 	p(udps_opackets, "\t%u datagram%s output\n");
 	t_swcsum = udpstat.udps_snd_swcsum + udpstat.udps_snd6_swcsum;
-	if ((t_swcsum - pt_swcsum) || sflag <= 1)
-        printf("\t\t%u checksummed in software\n", (t_swcsum - pt_swcsum));
+	if ((t_swcsum - pt_swcsum) || params->sflag <= 1)
+		printf("\t\t%u checksummed in software\n", (t_swcsum - pt_swcsum));
 	p2(udps_snd_swcsum, udps_snd_swcsum_bytes,
-	    "\t\t\t%u datagram%s (%u byte%s) over IPv4\n");
+	   "\t\t\t%u datagram%s (%u byte%s) over IPv4\n");
 #if INET6
 	p2(udps_snd6_swcsum, udps_snd6_swcsum_bytes,
-	    "\t\t\t%u datagram%s (%u byte%s) over IPv6\n");
+	   "\t\t\t%u datagram%s (%u byte%s) over IPv6\n");
 #endif /* INET6 */
 
-	if (interval > 0) {
+#if HAS_TCPSTAT_RST_SUPPRESSION
+	p(udps_port_unreach_dup_suppressed,"\t%llu duplicate IMCP packet%s for port unreachable suppressed\n");
+	p(udps_port_unreach_not_suppressed,"\t%llu ICMP packet%s for port unreachable not suppressed\n");
+#endif /* HAS_TCPSTAT_RST_SUPPRESSION */
+
+	if (params->interval > 0) {
 		bcopy(&udpstat, &pudpstat, len);
 		pr_swcsum = r_swcsum;
 		pt_swcsum = t_swcsum;
@@ -910,59 +991,143 @@ udp_stats(uint32_t off , char *name, int af )
 #undef p
 #undef p1a
 #undef p2
+
+	len = sizeof(pcbcount);
+	if (sysctlbyname("net.inet.udp.pcbcount", &pcbcount, &len, 0, 0) == -1) {
+		if (pcbcount != 0 || params->sflag <= 1 ) {
+			printf("\t%u open UDP socket%s\n", pcbcount, plural(pcbcount));
+		}
+	}
+
+	return 0;
+}
+
+int
+tcp_ifstats(struct netstat_parameters *params, char *ifname)
+{
+	size_t miblen = sizeof(struct ifmibdata_supplemental);
+	struct ifmibdata_supplemental ifmsupp = { 0 };
+	int mibname[6];
+	int ifindex;
+
+#define	p(f, m) if (ifmsupp.ifmd_packet_stats.f || params->sflag <= 1) \
+    printf(m, ifmsupp.ifmd_packet_stats.f, plural(ifmsupp.ifmd_packet_stats.f))
+
+	printf("tcp on %s\n", ifname);
+
+	if ((ifindex = if_nametoindex(ifname)) == 0) {
+		return -1;
+	}
+
+	/* Common OID prefix */
+	mibname[0] = CTL_NET;
+	mibname[1] = PF_LINK;
+	mibname[2] = NETLINK_GENERIC;
+	mibname[3] = IFMIB_IFDATA;
+	mibname[4] = ifindex;
+	mibname[5] = IFDATA_SUPPLEMENTAL;
+	if (sysctl(mibname, 6, &ifmsupp, &miblen, NULL, 0) == -1) {
+		warn("sysctl IFDATA_SUPPLEMENTAL");
+		return -1;
+	}
+
+	p(ifi_tcp_badformat, "\t%llu incoming packet%s with bad TCP header format\n");
+	p(ifi_tcp_unspecv6, "\t%llu incoming packet%s with unspecified IPv6 address\n");
+	p(ifi_tcp_synfin, "\t%llu incoming packet%s with SYN and FIN flags\n");
+	p(ifi_tcp_noconnnolist, "\t%llu incoming packet%s to closed port\n");
+	p(ifi_tcp_noconnlist, "\t%llu incoming packet%s for a closed socket\n");
+	p(ifi_tcp_listbadsyn, "\t%llu incoming packet%s with SYN with ACK or RST flags\n");
+	p(ifi_tcp_icmp6unreach, "\t%llu incoming packet%s to an IPv6 anycast address\n");
+	p(ifi_tcp_deprecate6, "\t%llu incoming packet%s to an IPv6 deprecated address\n");
+	p(ifi_tcp_rstinsynrcv, "\t%llu incoming RST packet%s in SYN_RECEIVED state\n");
+	p(ifi_tcp_ooopacket, "\t%llu incoming packet%s with bad ACK in connecting states\n");
+	p(ifi_tcp_dospacket, "\t%llu incoming packet%s with bad sequence number in SYN_RECEIVED state\n");
+	p(ifi_tcp_cleanup, "\t%llu incoming packet%s received after close\n");
+
+#undef p
+
+	return 0;
+}
+
+int
+udp_ifstats(struct netstat_parameters *params, char *ifname)
+{
+	size_t miblen = sizeof(struct ifmibdata_supplemental);
+	struct ifmibdata_supplemental ifmsupp = { 0 };
+	int mibname[6];
+	int ifindex;
+
+#define	p(f, m) if (ifmsupp.ifmd_packet_stats.f || params->sflag <= 1) \
+    printf(m, ifmsupp.ifmd_packet_stats.f, plural(ifmsupp.ifmd_packet_stats.f))
+
+	printf("udp on %s\n", ifname);
+
+	if ((ifindex = if_nametoindex(ifname)) == 0) {
+		return -1;
+	}
+
+	/* Common OID prefix */
+	mibname[0] = CTL_NET;
+	mibname[1] = PF_LINK;
+	mibname[2] = NETLINK_GENERIC;
+	mibname[3] = IFMIB_IFDATA;
+	mibname[4] = ifindex;
+	mibname[5] = IFDATA_SUPPLEMENTAL;
+	if (sysctl(mibname, 6, &ifmsupp, &miblen, NULL, 0) == -1) {
+		warn("sysctl IFDATA_SUPPLEMENTAL");
+		return -1;
+	}
+
+	p(ifi_udp_port_unreach, "\t%llu incoming packet%s for a closed port\n");
+	p(ifi_udp_port0, "\t%llu incoming packet%s destination port 0\n");
+	p(ifi_udp_badlength, "\t%llu incoming packet%s with a bad length\n");
+	p(ifi_udp_badchksum, "\t%llu incoming packet%s with a bad checksum\n");
+	p(ifi_udp_badmcast, "\t%llu incoming multicast packet%s for a closed port\n");
+	p(ifi_udp_cleanup, "\t%llu incoming packet%s for closed socket\n");
+	p(ifi_udp_badipsec, "\t%llu incoming packet%s not allowed by NECP\n");
+
+#undef p
+
+	return 0;
 }
 
 /*
  * Dump IP statistics structure.
  */
-void
-ip_stats(uint32_t off , char *name, int af )
+int
+ip_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct ipstat pipstat;
 	struct ipstat ipstat;
-	size_t ipstat_len = sizeof ipstat;
+	size_t len = sizeof ipstat;
+	u_int pcbcount;
 
-	static net_perf_t pout_net_perf, pin_net_perf;
-	net_perf_t out_net_perf, in_net_perf;
-	size_t out_net_perf_len = sizeof (out_net_perf);
-	size_t in_net_perf_len = sizeof (in_net_perf);
-
-	if (sysctlbyname("net.inet.ip.stats", &ipstat, &ipstat_len, 0, 0) < 0) {
+	if (sysctlbyname("net.inet.ip.stats", &ipstat, &len, 0, 0) < 0) {
 		warn("sysctl: net.inet.ip.stats");
-		return;
+		return -1;
 	}
 
-	if (sysctlbyname("net.inet.ip.output_perf_data", &out_net_perf, &out_net_perf_len, 0, 0) < 0) {
-		warn("sysctl: net.inet.ip.output_perf_data");
-		bzero(&out_net_perf, out_net_perf_len);
-	}
-
-	if (sysctlbyname("net.inet.ip.input_perf_data", &in_net_perf, &in_net_perf_len, 0, 0) < 0) {
-		warn("sysctl: net.inet.ip.input_perf_data");
-		bzero(&in_net_perf, in_net_perf_len);
-	}
-
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf("%s:\n", name);
 
 #define	IPDIFF(f) (ipstat.f - pipstat.f)
-#define	p(f, m) if (IPDIFF(f) || sflag <= 1) \
-    printf(m, IPDIFF(f), plural(IPDIFF(f)))
-#define	p1a(f, m) if (IPDIFF(f) || sflag <= 1) \
-    printf(m, IPDIFF(f))
-#define	p2(f1, f2, m) if (IPDIFF(f1) || IPDIFF(f2) || sflag <= 1) \
-    printf(m, IPDIFF(f1), plural(IPDIFF(f1)), IPDIFF(f2), plural(IPDIFF(f2)))
+#define	p(f, m) if (IPDIFF(f) || params->sflag <= 1) \
+printf(m, IPDIFF(f), plural(IPDIFF(f)))
+#define	p1a(f, m) if (IPDIFF(f) || params->sflag <= 1) \
+printf(m, IPDIFF(f))
+#define	p2(f1, f2, m) if (IPDIFF(f1) || IPDIFF(f2) || params->sflag <= 1) \
+printf(m, IPDIFF(f1), plural(IPDIFF(f1)), IPDIFF(f2), plural(IPDIFF(f2)))
 
 	p(ips_total, "\t%u total packet%s received\n");
 	p(ips_badsum, "\t\t%u bad header checksum%s\n");
 	p2(ips_rcv_swcsum, ips_rcv_swcsum_bytes,
-	    "\t\t%u header%s (%u byte%s) checksummed in software\n");
+	   "\t\t%u header%s (%u byte%s) checksummed in software\n");
 	p1a(ips_toosmall, "\t\t%u with size smaller than minimum\n");
 	p1a(ips_tooshort, "\t\t%u with data size < data length\n");
 	p1a(ips_adj, "\t\t%u with data size > data length\n");
 	p(ips_adj_hwcsum_clr,
-	    "\t\t\t%u packet%s forced to software checksum\n");
+	  "\t\t\t%u packet%s forced to software checksum\n");
 	p1a(ips_toolong, "\t\t%u with ip length > max ip packet size\n");
 	p1a(ips_badhlen, "\t\t%u with header length < data size\n");
 	p1a(ips_badlen, "\t\t%u with data length < header length\n");
@@ -976,7 +1141,7 @@ ip_stats(uint32_t off , char *name, int af )
 	p(ips_noproto, "\t\t%u packet%s for unknown/unsupported protocol\n");
 	p(ips_forward, "\t\t%u packet%s forwarded");
 	p(ips_fastforward, " (%u packet%s fast forwarded)");
-	if (IPDIFF(ips_forward) || sflag <= 1)
+	if (IPDIFF(ips_forward) || params->sflag <= 1)
 		putchar('\n');
 	p(ips_cantforward, "\t\t%u packet%s not forwardable\n");
 	p(ips_notmember,
@@ -997,30 +1162,6 @@ ip_stats(uint32_t off , char *name, int af )
 	p(ips_rcv_if_no_match,
 	  "\t\t%u input packet%s with no interface address match\n");
 
-#define INPERFDIFF(f) (in_net_perf.f - pin_net_perf.f)
-	if (INPERFDIFF(np_total_pkts) > 0 && in_net_perf.np_total_usecs > 0) {
-		printf("\tInput Performance Stats:\n");
-		printf("\t\t%llu total packets measured\n", INPERFDIFF(np_total_pkts));
-		printf("\t\t%llu total usec elapsed\n", INPERFDIFF(np_total_usecs));
-		printf("\t\t%f usec per packet\n",
-		    (double)in_net_perf.np_total_usecs/(double)in_net_perf.np_total_pkts);
-		printf("\t\tHistogram:\n");
-		printf("\t\t\t x <= %u: %llu\n", in_net_perf.np_hist_bars[0],
-		    INPERFDIFF(np_hist1));
-		printf("\t\t\t %u < x <= %u: %llu\n",
-		    in_net_perf.np_hist_bars[0], in_net_perf.np_hist_bars[1],
-		    INPERFDIFF(np_hist2));
-		printf("\t\t\t %u < x <= %u: %llu\n",
-		    in_net_perf.np_hist_bars[1], in_net_perf.np_hist_bars[2],
-		    INPERFDIFF(np_hist3));
-		printf("\t\t\t %u < x <= %u: %llu\n",
-		    in_net_perf.np_hist_bars[2], in_net_perf.np_hist_bars[3],
-		    INPERFDIFF(np_hist4));
-		printf("\t\t\t %u < x: %llu\n",
-		    in_net_perf.np_hist_bars[3], INPERFDIFF(np_hist5));
-	}
-#undef INPERFDIFF
-
 	p(ips_localout, "\t%u packet%s sent from this host\n");
 	p(ips_rawout, "\t\t%u packet%s sent with fabricated ip header\n");
 	p(ips_odropped,
@@ -1032,74 +1173,58 @@ ip_stats(uint32_t off , char *name, int af )
 	p(ips_nogif, "\t\t%u tunneling packet%s that can't find gif\n");
 	p(ips_badaddr, "\t\t%u datagram%s with bad address in header\n");
 	p(ips_pktdropcntrl,
-	    "\t\t%u packet%s dropped due to no bufs for control data\n");
+	  "\t\t%u packet%s dropped due to no bufs for control data\n");
 	p(ips_necp_policy_drop, "\t\t%u packet%s dropped due to NECP policy\n");
 	p2(ips_snd_swcsum, ips_snd_swcsum_bytes,
-	    "\t\t%u header%s (%u byte%s) checksummed in software\n");
+	   "\t\t%u header%s (%u byte%s) checksummed in software\n");
 
-#define OUTPERFDIFF(f) (out_net_perf.f - pout_net_perf.f)
-	if (OUTPERFDIFF(np_total_pkts) > 0 && out_net_perf.np_total_usecs > 0) {
-		printf("\tOutput Performance Stats:\n");
-		printf("\t\t%llu total packets measured\n", OUTPERFDIFF(np_total_pkts));
-		printf("\t\t%llu total usec elapsed\n", OUTPERFDIFF(np_total_usecs));
-		printf("\t\t%f usec per packet\n",
-		    (double)out_net_perf.np_total_usecs/(double)out_net_perf.np_total_pkts);
-		printf("\t\tHistogram:\n");
-		printf("\t\t\t x <= %u: %llu\n", out_net_perf.np_hist_bars[0],
-		    OUTPERFDIFF(np_hist1));
-		printf("\t\t\t %u < x <= %u: %llu\n",
-		    out_net_perf.np_hist_bars[0], out_net_perf.np_hist_bars[1],
-		    OUTPERFDIFF(np_hist2));
-		printf("\t\t\t %u < x <= %u: %llu\n",
-		    out_net_perf.np_hist_bars[1], out_net_perf.np_hist_bars[2],
-		    OUTPERFDIFF(np_hist3));
-		printf("\t\t\t %u < x <= %u: %llu\n",
-		    out_net_perf.np_hist_bars[2], out_net_perf.np_hist_bars[3],
-		    OUTPERFDIFF(np_hist4));
-		printf("\t\t\t %u < x: %llu\n",
-		    out_net_perf.np_hist_bars[3], OUTPERFDIFF(np_hist5));
-	}
-#undef OUTPERFDIFF
-
-	if (interval > 0) {
-		bcopy(&ipstat, &pipstat, ipstat_len);
-		bcopy(&in_net_perf, &pin_net_perf, in_net_perf_len);
-		bcopy(&out_net_perf, &pout_net_perf, out_net_perf_len);
+	if (params->interval > 0) {
+		bcopy(&ipstat, &pipstat, len);
 	}
 
 #undef IPDIFF
 #undef p
 #undef p1a
 #undef p2
+
+	len = sizeof(pcbcount);
+	if (sysctlbyname("net.inet.raw.pcbcount", &pcbcount, &len, 0, 0) == -1)
+		return -1;
+
+	if (pcbcount != 0 || params->sflag <= 1 ) {
+		printf("\t%u open raw IP socket%s\n", pcbcount, plural((pcbcount)));
+	}
+
+	return 0;;
 }
 
 /*
  * Dump ARP statistics structure.
  */
-void
-arp_stats(uint32_t off, char *name, int af)
+int
+arp_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct arpstat parpstat;
 	struct arpstat arpstat;
 	size_t len = sizeof (arpstat);
 
 	if (sysctlbyname("net.link.ether.inet.stats", &arpstat,
-	    &len, 0, 0) < 0) {
+			 &len, 0, 0) < 0) {
 		warn("sysctl: net.link.ether.inet.stats");
-		return;
+		return -1;
 	}
 
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf("%s:\n", name);
 
 #define	ARPDIFF(f) (arpstat.f - parpstat.f)
-#define	p(f, m) if (ARPDIFF(f) || sflag <= 1) \
-    printf(m, ARPDIFF(f), plural(ARPDIFF(f)))
-#define	p2(f, m) if (ARPDIFF(f) || sflag <= 1) \
-    printf(m, ARPDIFF(f), pluralies(ARPDIFF(f)))
-#define	p3(f, m) if (ARPDIFF(f) || sflag <= 1) \
-    printf(m, ARPDIFF(f), plural(ARPDIFF(f)), pluralies(ARPDIFF(f)))
+#define	p(f, m) if (ARPDIFF(f) || params->sflag <= 1) \
+printf(m, ARPDIFF(f), plural(ARPDIFF(f)))
+#define	p2(f, m) if (ARPDIFF(f) || params->sflag <= 1) \
+printf(m, ARPDIFF(f), pluralies(ARPDIFF(f)))
+#define	p3(f, m) if (ARPDIFF(f) || params->sflag <= 1) \
+printf(m, ARPDIFF(f), plural(ARPDIFF(f)), pluralies(ARPDIFF(f)))
 
 	p(txrequests, "\t%u broadast ARP request%s sent\n");
 	p(txurequests, "\t%u unicast ARP request%s sent\n");
@@ -1117,12 +1242,14 @@ arp_stats(uint32_t off, char *name, int af)
 	p2(timeouts, "\t%u ARP entr%s timed out\n");
 	p(dupips, "\t%u Duplicate IP%s seen\n");
 
-	if (interval > 0)
+	if (params->interval > 0)
 		bcopy(&arpstat, &parpstat, len);
 
 #undef ARPDIFF
 #undef p
 #undef p2
+
+	return 0;
 }
 
 static	char *icmpnames[] = {
@@ -1150,8 +1277,8 @@ static	char *icmpnames[] = {
 /*
  * Dump ICMP statistics.
  */
-void
-icmp_stats(uint32_t off , char *name, int af )
+int
+icmp_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct icmpstat picmpstat;
 	struct icmpstat icmpstat;
@@ -1167,21 +1294,21 @@ icmp_stats(uint32_t off , char *name, int af )
 	len = sizeof icmpstat;
 	memset(&icmpstat, 0, len);
 	if (sysctl(mib, 4, &icmpstat, &len, (void *)0, 0) < 0)
-		return;		/* XXX should complain, but not traditional */
+		return -1;		/* XXX should complain, but not traditional */
 
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf("%s:\n", name);
 
 #define	ICMPDIFF(f) (icmpstat.f - picmpstat.f)
-#define	p(f, m) if (ICMPDIFF(f) || sflag <= 1) \
-    printf(m, ICMPDIFF(f), plural(ICMPDIFF(f)))
-#define	p1a(f, m) if (ICMPDIFF(f) || sflag <= 1) \
-    printf(m, ICMPDIFF(f))
+#define	p(f, m) if (ICMPDIFF(f) || params->sflag <= 1) \
+printf(m, ICMPDIFF(f), plural(ICMPDIFF(f)))
+#define	p1a(f, m) if (ICMPDIFF(f) || params->sflag <= 1) \
+printf(m, ICMPDIFF(f))
 
 	p(icps_error, "\t%u call%s to icmp_error\n");
 	p(icps_oldicmp,
-	    "\t%u error%s not generated 'cuz old message was icmp\n");
+	  "\t%u error%s not generated 'cuz old message was icmp\n");
 	for (first = 1, i = 0; i < ICMP_MAXTYPE + 1; i++)
 		if (ICMPDIFF(icps_outhist[i]) != 0) {
 			if (first) {
@@ -1189,7 +1316,7 @@ icmp_stats(uint32_t off , char *name, int af )
 				first = 0;
 			}
 			printf("\t\t%s: %u\n", icmpnames[i],
-				ICMPDIFF(icps_outhist[i]));
+			       ICMPDIFF(icps_outhist[i]));
 		}
 	p(icps_badcode, "\t%u message%s with bad code fields\n");
 	p(icps_tooshort, "\t%u message%s < minimum length\n");
@@ -1204,7 +1331,7 @@ icmp_stats(uint32_t off , char *name, int af )
 				first = 0;
 			}
 			printf("\t\t%s: %u\n", icmpnames[i],
-				ICMPDIFF(icps_inhist[i]));
+			       ICMPDIFF(icps_inhist[i]));
 		}
 	p(icps_reflect, "\t%u message response%s generated\n");
 
@@ -1214,19 +1341,21 @@ icmp_stats(uint32_t off , char *name, int af )
 	mib[3] = ICMPCTL_MASKREPL;
 	len = sizeof i;
 	if (sysctl(mib, 4, &i, &len, (void *)0, 0) < 0)
-		return;
-	printf("\tICMP address mask responses are %sabled\n", 
+		return -1;
+	printf("\tICMP address mask responses are %sabled\n",
 	       i ? "en" : "dis");
 
-	if (interval > 0)
+	if (params->interval > 0)
 		bcopy(&icmpstat, &picmpstat, sizeof (icmpstat));
+
+	return 0;
 }
 
 /*
  * Dump IGMP statistics structure.
  */
-void
-igmp_stats(uint32_t off , char *name, int af )
+int
+igmp_stats(struct netstat_parameters *params, uint32_t off, char *name, int af)
 {
 	static struct igmpstat_v3 pigmpstat;
 	struct igmpstat_v3 igmpstat;
@@ -1234,27 +1363,27 @@ igmp_stats(uint32_t off , char *name, int af )
 
 	if (sysctlbyname("net.inet.igmp.v3stats", &igmpstat, &len, 0, 0) < 0) {
 		warn("sysctl: net.inet.igmp.v3stats");
-		return;
+		return -1;
 	}
 
 	if (igmpstat.igps_version != IGPS_VERSION_3) {
 		warnx("%s: version mismatch (%d != %d)", __func__,
-		    igmpstat.igps_version, IGPS_VERSION_3);
+		      igmpstat.igps_version, IGPS_VERSION_3);
 	}
 	if (igmpstat.igps_len != IGPS_VERSION3_LEN) {
 		warnx("%s: size mismatch (%d != %d)", __func__,
-		    igmpstat.igps_len, IGPS_VERSION3_LEN);
+		      igmpstat.igps_len, IGPS_VERSION3_LEN);
 	}
 
-	if (interval && vflag > 0)
+	if (params->interval && params->vflag > 0)
 		print_time();
 	printf("%s:\n", name);
 
 #define	IGMPDIFF(f) ((uintmax_t)(igmpstat.f - pigmpstat.f))
-#define	p64(f, m) if (IGMPDIFF(f) || sflag <= 1) \
-    printf(m, IGMPDIFF(f), plural(IGMPDIFF(f)))
-#define	py64(f, m) if (IGMPDIFF(f) || sflag <= 1) \
-    printf(m, IGMPDIFF(f), IGMPDIFF(f) != 1 ? "ies" : "y")
+#define	p64(f, m) if (IGMPDIFF(f) || params->sflag <= 1) \
+printf(m, IGMPDIFF(f), plural(IGMPDIFF(f)))
+#define	py64(f, m) if (IGMPDIFF(f) || params->sflag <= 1) \
+printf(m, IGMPDIFF(f), IGMPDIFF(f) != 1 ? "ies" : "y")
 
 	p64(igps_rcv_total, "\t%ju message%s received\n");
 	p64(igps_rcv_tooshort, "\t%ju message%s received with too few bytes\n");
@@ -1263,7 +1392,7 @@ igmp_stats(uint32_t off , char *name, int af )
 	py64(igps_rcv_v1v2_queries, "\t%ju V1/V2 membership quer%s received\n");
 	py64(igps_rcv_v3_queries, "\t%ju V3 membership quer%s received\n");
 	py64(igps_rcv_badqueries,
-	    "\t%ju membership quer%s received with invalid field(s)\n");
+	     "\t%ju membership quer%s received with invalid field(s)\n");
 	py64(igps_rcv_gen_queries, "\t%ju general quer%s received\n");
 	py64(igps_rcv_group_queries, "\t%ju group quer%s received\n");
 	py64(igps_rcv_gsr_queries, "\t%ju group-source quer%s received\n");
@@ -1272,48 +1401,50 @@ igmp_stats(uint32_t off , char *name, int af )
 	p64(igps_rcv_badreports,
 	    "\t%ju membership report%s received with invalid field(s)\n");
 	p64(igps_rcv_ourreports,
-"\t%ju membership report%s received for groups to which we belong\n");
-        p64(igps_rcv_nora, "\t%ju V3 report%s received without Router Alert\n");
-        p64(igps_snd_reports, "\t%ju membership report%s sent\n");
+	    "\t%ju membership report%s received for groups to which we belong\n");
+	p64(igps_rcv_nora, "\t%ju V3 report%s received without Router Alert\n");
+	p64(igps_snd_reports, "\t%ju membership report%s sent\n");
 
-	if (interval > 0)
+	if (params->interval > 0)
 		bcopy(&igmpstat, &pigmpstat, len);
 
 #undef IGMPDIFF
 #undef p64
 #undef py64
+
+	return 0;
 }
 
 /*
  * Pretty print an Internet address (net address + port).
  */
 void
-inetprint(struct in_addr *in, int port, char *proto, int numeric_port)
+inetprint(struct netstat_parameters *params, struct in_addr *in, int port, char *proto, int numeric_port)
 {
 	struct servent *sp = 0;
 	char line[80], *cp;
 	int width;
 
-	if (Wflag)
-	    snprintf(line, sizeof(line), "%s.", inetname(in));
+	if (params->Wflag)
+		snprintf(line, sizeof(line), "%s.", inetname(params, in));
 	else
-	    snprintf(line, sizeof(line), "%.*s.", (Aflag && !numeric_port) ? 12 : 16, inetname(in));
+		snprintf(line, sizeof(line), "%.*s.", (params->Aflag && !numeric_port) ? 12 : 16, inetname(params, in));
 	cp = index(line, '\0');
 	if (!numeric_port && port)
 #ifdef _SERVICE_CACHE_
 		sp = _serv_cache_getservbyport(port, proto);
 #else
-		sp = getservbyport((int)port, proto);
+	sp = getservbyport((int)port, proto);
 #endif
 	if (sp || port == 0)
 		snprintf(cp, sizeof(line) - (cp - line), "%.15s ", sp ? sp->s_name : "*");
 	else
 		snprintf(cp, sizeof(line) - (cp - line), "%d ", ntohs((u_short)port));
-	width = (Aflag && !Wflag) ? 18 : 22;
-	if (Wflag)
-	    printf("%-*s ", width, line);
+	width = params->lflag ? 45 : params->Aflag ? 18 : 22;
+	if (params->Wflag)
+		printf("%-*s ", width, line);
 	else
-	    printf("%-*.*s ", width, width, line);
+		printf("%-*.*s ", width, width, line);
 }
 
 /*
@@ -1322,7 +1453,7 @@ inetprint(struct in_addr *in, int port, char *proto, int numeric_port)
  * numeric value, otherwise try for symbolic name.
  */
 char *
-inetname(struct in_addr *inp)
+inetname(struct netstat_parameters *params, struct in_addr *inp)
 {
 	register char *cp;
 	static char line[MAXHOSTNAMELEN];
@@ -1330,7 +1461,7 @@ inetname(struct in_addr *inp)
 	struct netent *np;
 
 	cp = 0;
-	if (!nflag && inp->s_addr != INADDR_ANY) {
+	if (!params->nflag && inp->s_addr != INADDR_ANY) {
 		int net = inet_netof(*inp);
 		int lna = inet_lnaof(*inp);
 
@@ -1343,7 +1474,7 @@ inetname(struct in_addr *inp)
 			hp = gethostbyaddr((char *)inp, sizeof (*inp), AF_INET);
 			if (hp) {
 				cp = hp->h_name;
-				 //### trimdomain(cp, strlen(cp));
+				cp = clean_non_printable(cp, strlen(cp));
 			}
 		}
 	}
@@ -1358,4 +1489,33 @@ inetname(struct in_addr *inp)
 		    C(inp->s_addr >> 16), C(inp->s_addr >> 8), C(inp->s_addr));
 	}
 	return (line);
+}
+
+int
+tcp_reinit(struct netstat_parameters *params, uint32_t off, char *name, int af)
+{
+#pragma unused(params, off, name, af)
+	tcp_done = 0;
+
+	return 0;
+}
+
+int
+udp_reinit(struct netstat_parameters *params, uint32_t off, char *name, int af)
+{
+#pragma unused(params, off, name, af)
+	udp_done = 0;
+
+	return 0;
+}
+
+void
+in_addr_print(struct netstat_parameters *params, struct in_addr *in)
+{
+	char line[80];
+	int width;
+
+	snprintf(line, sizeof(line), "%s", inetname(params, in));
+	width = params->lflag ? 40 : 18;
+	printf("%-*.*s ", width, width, line);
 }

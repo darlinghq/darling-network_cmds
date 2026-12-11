@@ -13,7 +13,6 @@ add_darling_executable(ifconfig
 	af_inet.c
 	af_inet6.c
 	af_link.c
-	if6lowpan.c
 	ifbond.c
 	ifbridge.c
 	ifclone.c

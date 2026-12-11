@@ -74,6 +74,9 @@
 #include <net/ethernet.h>
 #include <net/route.h>
 #include <net/ntstat.h>
+#include <net/pktsched/pktsched_fq_codel.h>
+
+#include <skywalk/os_channel.h>
 
 #include <net/pktsched/pktsched.h>
 #include <net/classq/if_classq.h>
@@ -92,6 +95,7 @@
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 
 #include <assert.h>
 
@@ -106,53 +110,34 @@
     ((caddr_t)p + (p->sa_len ? ROUNDUP(p->sa_len, sizeof(uint32_t)) : \
     sizeof(uint32_t)))
 
+#ifndef FQ_IF_STATS_MAX_GROUPS
+#define FQ_IF_STATS_MAX_GROUPS 16
+#endif
+
 static void sidewaysintpr ();
 static void catchalarm (int);
 static char *sec2str(time_t);
-static void llreach_sysctl(uint32_t);
+static int llreach_sysctl(struct netstat_parameters *, uint32_t);
 static char *nsec_to_str(unsigned long long);
 static char *sched2str(unsigned int);
 static char *pri2str(unsigned int i);
 
-#define AVGN_MAX	8
-
-struct queue_stats {
-	int			 avgn;
-	double			 avg_bytes;
-	double			 avg_packets;
-	u_int64_t		 prev_bytes;
-	u_int64_t		 prev_packets;
-	unsigned int		 handle;
-};
-
-static void update_avg(struct if_ifclassq_stats *, struct queue_stats *);
-static void print_fq_codel_stats(int slot, struct fq_codel_classstats *,
-    struct queue_stats *);
-
-struct queue_stats qstats[IFCQ_SC_MAX];
+static void print_fq_codel_stats(struct netstat_parameters *, int slot, struct fq_codel_classstats *, uint8_t);
 
 #ifdef INET6
-char *netname6 (struct sockaddr_in6 *, struct sockaddr *);
 static char ntop_buf[INET6_ADDRSTRLEN];		/* for inet_ntop() */
 #endif
 
 /*
  * Display a formatted value, or a '-' in the same space.
  */
-static void
-show_stat(const char *fmt, int width, u_int64_t value, short showvalue)
-{
-	char newfmt[32];
-
-	/* Construct the format string */
-	if (showvalue) {
-		snprintf(newfmt, sizeof(newfmt), "%%%d%s", width, fmt);
-		printf(newfmt, value);
-	} else {
-		snprintf(newfmt, sizeof(newfmt), "%%%ds", width);
-		printf(newfmt, "-");
-	}
-}
+#define show_stat(fmt, width,  value, showvalue) do { \
+	if (showvalue) { \
+		printf("%*" fmt, width, value); \
+	} else { \
+		printf("%*s", width, "-"); \
+	} \
+} while (0)
 
 size_t
 get_rti_info(int addrs, struct sockaddr *sa, struct sockaddr **rti_info)
@@ -176,7 +161,7 @@ get_rti_info(int addrs, struct sockaddr *sa, struct sockaddr **rti_info)
 }
 
 static void
-multipr(int family, char *buf, char *lim)
+multipr(struct netstat_parameters *params, int family, char *buf, char *lim)
 {
     char  *next;
 
@@ -200,7 +185,7 @@ multipr(int family, char *buf, char *lim)
 			case AF_INET: {
 				struct sockaddr_in *sin = (struct sockaddr_in *)sa;
 
-				fmt = routename(sin->sin_addr.s_addr);
+				fmt = routename(params, sin->sin_addr.s_addr);
 				break;
 			}
 	#ifdef INET6
@@ -242,11 +227,53 @@ multipr(int family, char *buf, char *lim)
 	}
 }
 
+static void
+print_intpr_header(struct netstat_parameters *params, bool first)
+{
+		if (first == false ) {
+			putchar('\n');
+		}
+
+		if (params->lflag) {
+			printf("%-14.14s %-5.5s %-39.39s %-39.39s %8.8s %5.5s",
+				   "Name", "Mtu", "Network", "Address", "Ipkts", "Ierrs");
+		} else {
+			printf("%-10.10s %-5.5s %-13.13s %-15.15s %8.8s %5.5s",
+				   "Name", "Mtu", "Network", "Address", "Ipkts", "Ierrs");
+		}
+		if (params->prioflag >= 0)
+			printf(" %8.8s %8.8s", "Itcpkts", "Ipvpkts");
+		if (params->bflag) {
+			printf(" %10.10s","Ibytes");
+			if (params->prioflag >= 0)
+				printf(" %8.8s %8.8s", "Itcbytes", "Ipvbytes");
+		}
+		printf(" %8.8s %5.5s", "Opkts", "Oerrs");
+		if (params->prioflag >= 0)
+			printf(" %8.8s %8.8s", "Otcpkts", "Opvpkts");
+		if (params->bflag) {
+			printf(" %10.10s","Obytes");
+			if (params->prioflag >= 0)
+				printf(" %8.8s %8.8s", "Otcbytes", "Opvbytes");
+		}
+		printf(" %5s", "Coll");
+		if (params->tflag)
+			printf(" %s", "Time");
+		if (params->dflag)
+			printf(" %s", "Drop");
+		if (params->Fflag) {
+			printf(" %8.8s", "Fpkts");
+			if (params->bflag)
+				printf(" %10.10s", "Fbytes");
+		}
+		putchar('\n');
+}
+
 /*
  * Print a description of the network interfaces.
  */
-void
-intpr(void (*pfunc)(char *))
+int
+intpr(struct netstat_parameters *params, void (*pfunc)(struct netstat_parameters *, char *))
 {
 	u_int64_t opackets = 0;
 	u_int64_t ipackets = 0;
@@ -270,14 +297,16 @@ intpr(void (*pfunc)(char *))
 	struct if_msghdr *ifm;
 	struct sockaddr *rti_info[RTAX_MAX];
 	unsigned int ifindex = 0;
+	char last_ifname[32] = { 0 };
+	int retval = 0;
 
-	if (interval) {
-		sidewaysintpr();
-		return;
+	if (params->interval) {
+		sidewaysintpr(params);
+		goto done;
 	}
 
-	if (interface != 0)
-		ifindex = if_nametoindex(interface);
+	if (params->interface != 0)
+		ifindex = if_nametoindex(params->interface);
 
 	mib[0]	= CTL_NET;			// networking subsystem
 	mib[1]	= PF_ROUTE;			// type of information
@@ -285,53 +314,20 @@ intpr(void (*pfunc)(char *))
 	mib[3]	= 0;				// address family
 	mib[4]	= NET_RT_IFLIST2;	// operation
 	mib[5]	= 0;
-	if (sysctl(mib, 6, NULL, &len, NULL, 0) < 0)
-		return;
+	if (sysctl(mib, 6, NULL, &len, NULL, 0) < 0) {
+		goto done;
+	}
 	if ((buf = malloc(len)) == NULL) {
-		printf("malloc failed\n");
-		exit(1);
+		snprintf(params->errbuf, sizeof(params->errbuf), "malloc failed");
+		retval = -1;
+		goto done;
 	}
 	if (sysctl(mib, 6, buf, &len, NULL, 0) < 0) {
-		if (buf)
-			free(buf);
-		return;
+		goto done;
 	}
 
-	if (!pfunc) {
-		if (lflag) {
-			printf("%-10.10s %-5.5s %-39.39s %-39.39s %8.8s %5.5s",
-				   "Name", "Mtu", "Network", "Address", "Ipkts", "Ierrs");
-		} else {
-			printf("%-10.10s %-5.5s %-13.13s %-15.15s %8.8s %5.5s",
-				   "Name", "Mtu", "Network", "Address", "Ipkts", "Ierrs");
-		}
-		if (prioflag >= 0)
-			printf(" %8.8s %8.8s", "Itcpkts", "Ipvpkts");
-		if (bflag) {
-			printf(" %10.10s","Ibytes");
-			if (prioflag >= 0)
-				printf(" %8.8s %8.8s", "Itcbytes", "Ipvbytes");
-		}
-		printf(" %8.8s %5.5s", "Opkts", "Oerrs");
-		if (prioflag >= 0)
-			printf(" %8.8s %8.8s", "Otcpkts", "Opvpkts");
-		if (bflag) {
-			printf(" %10.10s","Obytes");
-			if (prioflag >= 0)
-				printf(" %8.8s %8.8s", "Otcbytes", "Opvbytes");
-		}
-		printf(" %5s", "Coll");
-		if (tflag)
-			printf(" %s", "Time");
-		if (dflag)
-			printf(" %s", "Drop");
-		if (Fflag) {
-			printf(" %8.8s", "Fpkts");
-			if (bflag)
-				printf(" %10.10s", "Fbytes");
-		}
-		putchar('\n');
-	}
+	print_intpr_header(params, true);
+
 	lim = buf + len;
 	for (next = buf; next < lim; ) {
 		char *cp;
@@ -360,17 +356,12 @@ intpr(void (*pfunc)(char *))
 			int mibname[6];
 			size_t miblen = sizeof(struct ifmibdata_supplemental);
 
-			if (interface != 0 && if2m->ifm_index != ifindex)
+			if (params->interface != NULL && if2m->ifm_index != ifindex)
 				continue;
 
 			/* The interface name is not a zero-ended string */
 			memcpy(name, sdl->sdl_data, MIN(sizeof(name) - 1, sdl->sdl_nlen));
 			name[MIN(sizeof(name) - 1, sdl->sdl_nlen)] = 0;
-
-			if (pfunc) {
-				(*pfunc)(name);
-				continue;
-			}
 
 			cp = index(name, '\0');
 			if ((if2m->ifm_flags & IFF_UP) == 0)
@@ -379,7 +370,7 @@ intpr(void (*pfunc)(char *))
 
 			/*
 			 * Get the interface stats.  These may get
-			 * overriden below on a per-interface basis.
+			 * overriden below on a per interface basis.
 			 */
 			opackets = if2m->ifm_data.ifi_opackets;
 			ipackets = if2m->ifm_data.ifi_ipackets;
@@ -399,14 +390,16 @@ intpr(void (*pfunc)(char *))
 			mibname[3] = IFMIB_IFDATA;
 			mibname[4] = if2m->ifm_index;
 			mibname[5] = IFDATA_SUPPLEMENTAL;
-			if (sysctl(mibname, 6, &ifmsupp, &miblen, NULL, 0) == -1)
-				err(1, "sysctl IFDATA_SUPPLEMENTAL");
-
+			if (sysctl(mibname, 6, &ifmsupp, &miblen, NULL, 0) == -1) {
+				warn("sysctl IFDATA_SUPPLEMENTAL");
+				retval = -1;
+				goto done;
+			}
 			fpackets = ifmsupp.ifmd_data_extended.ifi_fpackets;
 			fbytes = ifmsupp.ifmd_data_extended.ifi_fbytes;
 
-			if (prioflag >= 0) {
-				switch (prioflag) {
+			if (params->prioflag >= 0) {
+				switch (params->prioflag) {
 				case SO_TC_BE:
 					ift_itcp = ifmsupp.ifmd_traffic_class.ifi_ibepackets;
 					ift_itcb = ifmsupp.ifmd_traffic_class.ifi_ibebytes;
@@ -451,10 +444,12 @@ intpr(void (*pfunc)(char *))
 			get_rti_info(if2m->ifm_addrs,
 			    (struct sockaddr*)(if2m + 1), rti_info);
 			sa = rti_info[RTAX_IFP];
+
+
 		} else if (ifm->ifm_type == RTM_NEWADDR) {
 			struct ifa_msghdr *ifam = (struct ifa_msghdr *)ifm;
 
-			if (interface != 0 && ifam->ifam_index != ifindex)
+			if (params->interface != NULL && ifam->ifam_index != ifindex)
 				continue;
 			get_rti_info(ifam->ifam_addrs,
 			    (struct sockaddr*)(ifam + 1), rti_info);
@@ -462,20 +457,35 @@ intpr(void (*pfunc)(char *))
 		} else {
 			continue;
 		}
-		if (lflag) {
-			printf("%-10.10s %-5u ", name, mtu);
+
+		/*
+		 * When printing all the interfaces:
+		 * - print the per inteface protocol stats of the previous interface
+		 * - print the header again for the current interface
+		 */
+		if (strcmp(last_ifname, name) != 0) {
+			if (params->sflag && last_ifname[0] != 0) {
+				printprotoifstats(params, last_ifname);
+
+				print_intpr_header(params, false);
+			}
+			strncpy(last_ifname, name, sizeof(last_ifname));
+		}
+
+		if (params->lflag) {
+			printf("%-14.14s %-5u ", name, mtu);
 		} else {
-			printf("%-5.5s %-5u ", name, mtu);
+			printf("%-10.10s %-5u ", name, mtu);
 		}
 
 		if (sa == 0) {
-			printf(lflag ? "%-39.39s " : "%-13.13s ", "none");
-			printf(lflag ? "%-39.39s " : "%-15.15s ", "none");
+			printf(params->lflag ? "%-39.39s " : "%-13.13s ", "none");
+			printf(params->lflag ? "%-39.39s " : "%-15.15s ", "none");
 		} else {
 			switch (sa->sa_family) {
 			case AF_UNSPEC:
-				printf(lflag ? "%-39.39s " : "%-13.13s ", "none");
-				printf(lflag ? "%-39.39s " : "%-15.15s ", "none");
+				printf(params->lflag ? "%-39.39s " : "%-13.13s ", "none");
+				printf(params->lflag ? "%-39.39s " : "%-15.15s ", "none");
 				break;
 
 			case AF_INET: {
@@ -488,13 +498,13 @@ intpr(void (*pfunc)(char *))
 				    ((struct sockaddr_in *)
 				    rti_info[RTAX_NETMASK])->sin_len);
 
-				printf(lflag ? "%-39.39s " : "%-13.13s ",
-				    netname(sin->sin_addr.s_addr &
+				printf(params->lflag ? "%-39.39s " : "%-13.13s ",
+				    netname(params, sin->sin_addr.s_addr &
 				    mask.sin_addr.s_addr,
 				    ntohl(mask.sin_addr.s_addr)));
 
-				printf(lflag ? "%-39.39s " : "%-15.15s ",
-				    routename(sin->sin_addr.s_addr));
+				printf(params->lflag ? "%-39.39s " : "%-15.15s ",
+				    routename(params, sin->sin_addr.s_addr));
 
 				network_layer = 1;
 				break;
@@ -506,8 +516,8 @@ intpr(void (*pfunc)(char *))
 				struct sockaddr *mask =
 				    (struct sockaddr *)rti_info[RTAX_NETMASK];
 
-				printf(lflag ? "%-39.39s " : "%-11.11s ", netname6(sin6, mask));
-				printf(lflag ? "%-39.39s " : "%-17.17s ", (char *)inet_ntop(AF_INET6,
+				printf(params->lflag ? "%-39.39s " : "%-11.11s ", netname6(params, sin6, mask));
+				printf(params->lflag ? "%-39.39s " : "%-17.17s ", (char *)inet_ntop(AF_INET6,
 				    &sin6->sin6_addr, ntop_buf,
 				    sizeof(ntop_buf)));
 
@@ -523,7 +533,7 @@ intpr(void (*pfunc)(char *))
 				n = sdl->sdl_alen;
 				snprintf(linknum, sizeof(linknum),
 				    "<Link#%d>", sdl->sdl_index);
-				m = printf(lflag ? "%-39.39s " : "%-11.11s ", linknum);
+				m = printf(params->lflag ? "%-39.39s " : "%-11.11s ", linknum);
 				goto hexprint;
 			}
 
@@ -537,7 +547,7 @@ intpr(void (*pfunc)(char *))
 				while (--n >= 0)
 					m += printf("%02x%c", *cp++ & 0xff,
 						    n > 0 ? ':' : ' ');
-				m = (lflag ? 80 : 30) - m;
+				m = (params->lflag ? 80 : 30) - m;
 				while (m-- > 0)
 					putchar(' ');
 
@@ -550,16 +560,16 @@ intpr(void (*pfunc)(char *))
 		printf(" ");
 		show_stat("llu", 5, ierrors, link_layer);
 		printf(" ");
-		if (prioflag >= 0) {
+		if (params->prioflag >= 0) {
 			show_stat("llu", 8, ift_itcp, link_layer|network_layer);
 			printf(" ");
 			show_stat("llu", 8, ift_ipvp, link_layer|network_layer);
 			printf(" ");
 		}
-		if (bflag) {
+		if (params->bflag) {
 			show_stat("llu", 10, ibytes, link_layer|network_layer);
 			printf(" ");
-			if (prioflag >= 0) {
+			if (params->prioflag >= 0) {
 				show_stat("llu", 8, ift_itcb, link_layer|network_layer);
 				printf(" ");
 				show_stat("llu", 8, ift_ipvb, link_layer|network_layer);
@@ -570,16 +580,16 @@ intpr(void (*pfunc)(char *))
 		printf(" ");
 		show_stat("llu", 5, oerrors, link_layer);
 		printf(" ");
-		if (prioflag >= 0) {
+		if (params->prioflag >= 0) {
 			show_stat("llu", 8, ift_otcp, link_layer|network_layer);
 			printf(" ");
 			show_stat("llu", 8, ift_opvp, link_layer|network_layer);
 			printf(" ");
 		}
-		if (bflag) {
+		if (params->bflag) {
 			show_stat("llu", 10, obytes, link_layer|network_layer);
 			printf(" ");
-			if (prioflag >= 0) {
+			if (params->prioflag >= 0) {
 				show_stat("llu", 8, ift_otcb, link_layer|network_layer);
 				printf(" ");
 				show_stat("llu", 8, ift_opvb, link_layer|network_layer);
@@ -587,18 +597,18 @@ intpr(void (*pfunc)(char *))
 			}
 		}
 		show_stat("llu", 5, collisions, link_layer);
-		if (tflag) {
+		if (params->tflag) {
 			printf(" ");
 			show_stat("d", 3, timer, link_layer);
 		}
-		if (dflag) {
+		if (params->dflag) {
 			printf(" ");
 			show_stat("d", 3, drops, link_layer);
 		}
-		if (Fflag) {
+		if (params->Fflag) {
 			printf(" ");
 			show_stat("llu", 8, fpackets, link_layer|network_layer);
-			if (bflag) {
+			if (params->bflag) {
 				printf(" ");
 				show_stat("llu", 10, fbytes,
 				    link_layer|network_layer);
@@ -606,10 +616,20 @@ intpr(void (*pfunc)(char *))
 		}
 		putchar('\n');
 
-		if (aflag)
-			multipr(sa->sa_family, next, lim);
+		if (params->aflag)
+			multipr(params, sa->sa_family, next, lim);
 	}
+
+	/*
+	 * Finally print the statistics of the last interface
+	 */
+	if (params->sflag && last_ifname[0] != 0) {
+		printprotoifstats(params, last_ifname);
+	}
+done:
 	free(buf);
+
+	return retval;
 }
 
 struct	iftot {
@@ -645,7 +665,7 @@ u_char	signalled;			/* set if alarm goes off "early" */
  * XXX - should be rewritten to use ifmib(4).
  */
 static void
-sidewaysintpr()
+sidewaysintpr(struct netstat_parameters *params)
 {
 	struct iftot *total, *sum, *interesting;
 	register int line;
@@ -684,11 +704,11 @@ sidewaysintpr()
 	for (i = 0; i < ifcount; i++) {
 		struct ifmibdata *ifmd = ifmdall + i;
 
-		if (interface && strcmp(ifmd->ifmd_name, interface) == 0) {
+		if (params->interface && strcmp(ifmd->ifmd_name, params->interface) == 0) {
 			if ((interesting = calloc(ifcount,
 			    sizeof(struct iftot))) == NULL)
 				err(1, "malloc failed");
-			interesting_row = if_nametoindex(interface);
+			interesting_row = if_nametoindex(params->interface);
 			snprintf(interesting->ift_name, 16, "(%s)",
 			    ifmd->ifmd_name);;
 		}
@@ -700,19 +720,19 @@ sidewaysintpr()
 		err(1, "malloc failed");
 
 	/* create a timer that fires repeatedly every interval seconds */
-	timer_interval.it_value.tv_sec = interval;
+	timer_interval.it_value.tv_sec = params->interval;
 	timer_interval.it_value.tv_usec = 0;
-	timer_interval.it_interval.tv_sec = interval;
+	timer_interval.it_interval.tv_sec = params->interval;
 	timer_interval.it_interval.tv_usec = 0;
 	(void)signal(SIGALRM, catchalarm);
 	signalled = NO;
 	(void)setitimer(ITIMER_REAL, &timer_interval, NULL);
 	first = 1;
 banner:
-	if (vflag > 0)
+	if (params->vflag > 0)
 		printf("%9s", " ");
 
-	if (prioflag >= 0)
+	if (params->prioflag >= 0)
 		printf("%39s %39s %36s", "input",
 		    interesting ? interesting->ift_name : "(Total)", "output");
 	else
@@ -720,26 +740,26 @@ banner:
 		    interesting ? interesting->ift_name : "(Total)", "output");
 	putchar('\n');
 
-	if (vflag > 0)
+	if (params->vflag > 0)
 		printf("%9s", " ");
 
 	printf("%10s %5s %10s ", "packets", "errs", "bytes");
-	if (prioflag >= 0)
+	if (params->prioflag >= 0)
 		printf(" %10s %10s %10s %10s",
 		    "tcpkts", "tcbytes", "pvpkts", "pvbytes");
 	printf("%10s %5s %10s %5s", "packets", "errs", "bytes", "colls");
-	if (dflag)
+	if (params->dflag)
 		printf(" %5.5s", "drops");
-	if (prioflag >= 0)
+	if (params->prioflag >= 0)
 		printf(" %10s %10s %10s %10s",
 		    "tcpkts", "tcbytes", "pvpkts", "pvbytes");
-	if (Fflag)
+	if (params->Fflag)
 		printf(" %10s %10s", "fpackets", "fbytes");
 	putchar('\n');
 	fflush(stdout);
 	line = 0;
 loop:
-	if (vflag && !first)
+	if (params->vflag && !first)
 		print_time();
 
 	if (interesting != NULL) {
@@ -766,7 +786,7 @@ loop:
 			    ifmd.ifmd_data.ifi_ipackets - interesting->ift_ip,
 			    ifmd.ifmd_data.ifi_ierrors - interesting->ift_ie,
 			    ifmd.ifmd_data.ifi_ibytes - interesting->ift_ib);
-			switch (prioflag) {
+			switch (params->prioflag) {
 			case SO_TC_BE:
 				printf("%10llu %10llu ",
 				    ifmsupp.ifmd_traffic_class.ifi_ibepackets -
@@ -798,7 +818,7 @@ loop:
 			default:
 				break;
 			}
-			if (prioflag >= 0) {
+			if (params->prioflag >= 0) {
 				printf("%10llu %10llu ",
 				    ifmsupp.ifmd_traffic_class.ifi_ipvpackets -
 				    interesting->ift_ipvp,
@@ -810,10 +830,10 @@ loop:
 			    ifmd.ifmd_data.ifi_oerrors - interesting->ift_oe,
 			    ifmd.ifmd_data.ifi_obytes - interesting->ift_ob,
 			    ifmd.ifmd_data.ifi_collisions - interesting->ift_co);
-			if (dflag)
+			if (params->dflag)
 				printf(" %5llu",
 				    ifmd.ifmd_snd_drops - interesting->ift_dr);
-			switch (prioflag) {
+			switch (params->prioflag) {
 			case SO_TC_BE:
 				printf(" %10llu %10llu",
 				    ifmsupp.ifmd_traffic_class.ifi_obepackets -
@@ -845,14 +865,14 @@ loop:
 			default:
 				break;
 			}
-			if (prioflag >= 0) {
+			if (params->prioflag >= 0) {
 				printf("%10llu %10llu ",
 				    ifmsupp.ifmd_traffic_class.ifi_opvpackets -
 				    interesting->ift_opvp,
 				    ifmsupp.ifmd_traffic_class.ifi_opvbytes -
 				    interesting->ift_opvb);
 			}
-			if (Fflag) {
+			if (params->Fflag) {
 				printf("%10llu %10llu",
 				    ifmsupp.ifmd_data_extended.ifi_fpackets -
 				    interesting->ift_fp,
@@ -870,7 +890,7 @@ loop:
 		interesting->ift_dr = ifmd.ifmd_snd_drops;
 
 		/* private counters */
-		switch (prioflag) {
+		switch (params->prioflag) {
 		case SO_TC_BE:
 			interesting->ift_itcp =
 			    ifmsupp.ifmd_traffic_class.ifi_ibepackets;
@@ -914,7 +934,7 @@ loop:
 		default:
 			break;
 		}
-		if (prioflag >= 0) {
+		if (params->prioflag >= 0) {
 			interesting->ift_ipvp =
 			    ifmsupp.ifmd_traffic_class.ifi_ipvpackets;
 			interesting->ift_ipvb =
@@ -994,8 +1014,8 @@ loop:
 			sum->ift_co += ifmd->ifmd_data.ifi_collisions;
 			sum->ift_dr += ifmd->ifmd_snd_drops;
 			/* private counters */
-			if (prioflag >= 0) {
-				switch (prioflag) {
+			if (params->prioflag >= 0) {
+				switch (params->prioflag) {
 				case SO_TC_BE:
 					sum->ift_itcp += ifmsupp->ifmd_traffic_class.ifi_ibepackets;
 					sum->ift_itcb += ifmsupp->ifmd_traffic_class.ifi_ibebytes;
@@ -1036,7 +1056,7 @@ loop:
 				sum->ift_ip - total->ift_ip,
 				sum->ift_ie - total->ift_ie,
 				sum->ift_ib - total->ift_ib);
-			if (prioflag >= 0)
+			if (params->prioflag >= 0)
 				printf(" %10llu %10llu %10llu %10llu",
 				    sum->ift_itcp - total->ift_itcp,
 				    sum->ift_itcb - total->ift_itcb,
@@ -1047,15 +1067,15 @@ loop:
 				sum->ift_oe - total->ift_oe,
 				sum->ift_ob - total->ift_ob,
 				sum->ift_co - total->ift_co);
-			if (dflag)
+			if (params->dflag)
 				printf(" %5llu", sum->ift_dr - total->ift_dr);
-			if (prioflag >= 0)
+			if (params->prioflag >= 0)
 				printf(" %10llu %10llu %10llu %10llu",
 				    sum->ift_otcp - total->ift_otcp,
 				    sum->ift_otcb - total->ift_otcb,
 				    sum->ift_opvp - total->ift_opvp,
 				    sum->ift_opvb - total->ift_opvb);
-			if (Fflag)
+			if (params->Fflag)
 				printf(" %10llu %10llu",
 				    sum->ift_fp - total->ift_fp,
 				    sum->ift_fb - total->ift_fb);
@@ -1087,22 +1107,22 @@ loop:
 }
 
 void
-intervalpr(void (*pr)(uint32_t, char *, int), uint32_t off, char *name , int af)
+intervalpr(struct netstat_parameters *params, int (*pr)(struct netstat_parameters *, uint32_t, char *, int), uint32_t off, char *name, int af)
 {
 	struct itimerval timer_interval;
 	sigset_t sigset, oldsigset;
 
 	/* create a timer that fires repeatedly every interval seconds */
-	timer_interval.it_value.tv_sec = interval;
+	timer_interval.it_value.tv_sec = params->interval;
 	timer_interval.it_value.tv_usec = 0;
-	timer_interval.it_interval.tv_sec = interval;
+	timer_interval.it_interval.tv_sec = params->interval;
 	timer_interval.it_interval.tv_usec = 0;
 	(void) signal(SIGALRM, catchalarm);
 	signalled = NO;
 	(void) setitimer(ITIMER_REAL, &timer_interval, NULL);
 
 	for (;;) {
-		pr(off, name, af);
+		pr(params, off, name, af);
 
 		fflush(stdout);
 		sigemptyset(&sigset);
@@ -1158,20 +1178,22 @@ sec2str(total)
 	return(result);
 }
 
-void
-intpr_ri(void (*pfunc)(char *))
+int
+intpr_ri(struct netstat_parameters *params, void (*pfunc)(struct netstat_parameters *, char *))
 {
 	int mib[6];
 	char *buf = NULL, *lim, *next;
 	size_t len;
 	unsigned int ifindex = 0;
 	struct if_msghdr2 *if2m;
+	int retval = 0;
 
-	if (interface != 0) {
-		ifindex = if_nametoindex(interface);
+	if (params->interface != 0) {
+		ifindex = if_nametoindex(params->interface);
 		if (ifindex == 0) {
-			printf("interface name is not valid: %s\n", interface);
-			exit(1);
+			snprintf(params->errbuf, sizeof(params->errbuf), "interface name is not valid: %s", params->interface);
+			retval = -1;
+			goto done;
 		}
 	}
 
@@ -1182,20 +1204,20 @@ intpr_ri(void (*pfunc)(char *))
 	mib[4]	= NET_RT_IFLIST2;	/* operation */
 	mib[5]	= 0;
 	if (sysctl(mib, 6, NULL, &len, NULL, 0) < 0)
-		return;
+		goto done;
 	if ((buf = malloc(len)) == NULL) {
-		printf("malloc failed\n");
-		exit(1);
+		snprintf(params->errbuf, sizeof(params->errbuf), "malloc failed");
+		retval = -1;
+		goto done;
 	}
 	if (sysctl(mib, 6, buf, &len, NULL, 0) < 0) {
-		free(buf);
-		return;
+		goto done;
 	}
 
-	printf("%-6s %-17s %8.8s %-9.9s %4s %4s",
+	printf("%-6s %-17s %14.14s %-9.9s %4s %4s",
 	       "Proto", "Linklayer Address", "Netif", "Expire", "Refs",
 	       "Prbs");
-	if (xflag)
+	if (params->xflag)
 		printf(" %7s %7s %7s", "RSSI", "LQM", "NPM");
 	printf("\n");
 
@@ -1208,31 +1230,39 @@ intpr_ri(void (*pfunc)(char *))
 
 		if (if2m->ifm_type != RTM_IFINFO2)
 			continue;
-		else if (interface != 0 && if2m->ifm_index != ifindex)
+		else if (params->interface != 0 && if2m->ifm_index != ifindex)
 			continue;
 
-		llreach_sysctl(if2m->ifm_index);
+		retval = llreach_sysctl(params, if2m->ifm_index);
+		if (retval == -1) {
+			break;
+		}
 	}
+done:
 	free(buf);
+
+	return retval;
 }
 
-static void
-llreach_sysctl(uint32_t ifindex)
+static int
+llreach_sysctl(struct netstat_parameters *params, uint32_t ifindex)
 {
 #define	MAX_SYSCTL_TRY	5
 	int mib[6], i, ntry = 0;
 	size_t mibsize, len, needed, cnt;
 	struct if_llreach_info *lri;
 	struct timeval time;
-	char *buf;
+	char *buf = NULL;
 	char ifname[IF_NAMESIZE];
+	int retval = 0;
 
 	bzero(&mib, sizeof (mib));
 	mibsize = sizeof (mib) / sizeof (mib[0]);
 	if (sysctlnametomib("net.link.generic.system.llreach_info", mib,
 	    &mibsize) == -1) {
 		perror("sysctlnametomib");
-		return;
+		retval = -1;
+		goto out_free;
 	}
 
 	needed = 0;
@@ -1242,15 +1272,18 @@ llreach_sysctl(uint32_t ifindex)
 	do {
 		if (sysctl(mib, mibsize, NULL, &needed, NULL, 0) == -1) {
 			perror("sysctl net.link.generic.system.llreach_info");
-			return;
+			retval = -1;
+			goto out_free;
 		}
 		if ((buf = malloc(needed)) == NULL) {
 			perror("malloc");
-			return;
+			retval = -1;
+			goto out_free;
 		}
 		if (sysctl(mib, mibsize, buf, &needed, NULL, 0) == -1) {
 			if (errno != ENOMEM || ++ntry >= MAX_SYSCTL_TRY) {
 				perror("sysctl");
+				retval = -1;
 				goto out_free;
 			}
 			free(buf);
@@ -1267,7 +1300,7 @@ llreach_sysctl(uint32_t ifindex)
 		snprintf(ifname, sizeof (ifname), "%s", "?");
 
 	for (i = 0; i < cnt; i++, lri++) {
-		printf("0x%-4x %-17s %8.8s ", lri->lri_proto,
+		printf("0x%-4x %-17s %14.14s ", lri->lri_proto,
 		    ether_ntoa((struct ether_addr *)lri->lri_addr), ifname);
 
 		if (lri->lri_expire > time.tv_sec)
@@ -1281,7 +1314,7 @@ llreach_sysctl(uint32_t ifindex)
 		if (lri->lri_probes)
 			printf(" %4d", lri->lri_probes);
 
-		if (xflag) {
+		if (params->xflag) {
 			if (!lri->lri_probes)
 				printf(" %-4.4s", "none");
 
@@ -1341,107 +1374,159 @@ llreach_sysctl(uint32_t ifindex)
 out_free:
 	free(buf);
 #undef	MAX_SYSCTL_TRY
+
+	return retval;
 }
 
-void
-aqstatpr(void)
+int
+aqstatpr(struct netstat_parameters *params)
 {
-	unsigned int ifindex;
 	struct itimerval timer_interval;
 	struct if_qstatsreq ifqr;
 	struct if_ifclassq_stats *ifcqs;
 	sigset_t sigset, oldsigset;
 	u_int32_t scheduler;
-	int s, n;
+	int s = -1, n;
+	struct ifaddrs *ifap = NULL, *ifa;
+	const char *last_ifname = NULL;
+	int retval = 0;
 
-	if (cq < -1 || cq >= IFCQ_SC_MAX) {
+	if (params->cq < -1 || params->cq >= IFCQ_SC_MAX) {
 		fprintf(stderr, "Invalid classq index (range is 0-%d)\n",
 		     IFCQ_SC_MAX-1);
-		return;
-	}
-	ifindex = if_nametoindex(interface);
-	if (ifindex == 0) {
-		fprintf(stderr, "Invalid interface name\n");
-		return;
+		return -1;
 	}
 
 	ifcqs = malloc(sizeof (*ifcqs));
 	if (ifcqs == NULL) {
 		fprintf(stderr, "Unable to allocate memory\n");
-		return;
+		retval = -1;
+		goto done;
 	}
 
 	if ((s = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
 		perror("Warning: socket(AF_INET)");
-		free(ifcqs);
-		return;
+		retval = -1;
+		goto done;
 	}
-
-	bzero(&ifqr, sizeof (ifqr));
-	strlcpy(ifqr.ifqr_name, interface, sizeof (ifqr.ifqr_name));
-	ifqr.ifqr_buf = ifcqs;
-	ifqr.ifqr_len = sizeof (*ifcqs);
+	if (getifaddrs(&ifap) != 0) {
+		perror("getifaddrs");
+		retval = -1;
+		goto done;
+    }
 
 loop:
-	if (interval > 0) {
+	if (params->interval > 0) {
 		/* create a timer that fires repeatedly every interval seconds */
-		timer_interval.it_value.tv_sec = interval;
+		timer_interval.it_value.tv_sec = params->interval;
 		timer_interval.it_value.tv_usec = 0;
-		timer_interval.it_interval.tv_sec = interval;
+		timer_interval.it_interval.tv_sec = params->interval;
 		timer_interval.it_interval.tv_usec = 0;
 		(void) signal(SIGALRM, catchalarm);
 		signalled = NO;
 		(void) setitimer(ITIMER_REAL, &timer_interval, NULL);
 	}
 
-	ifqr.ifqr_slot = 0;
-	if (ioctl(s, SIOCGIFQUEUESTATS, (char *)&ifqr) < 0) {
-		if (errno == ENXIO) {
-			printf("Queue statistics are not available on %s\n",
-			    interface);
-		} else {
-			perror("Warning: ioctl(SIOCGIFQUEUESTATS)");
-		}
-		goto done;
-	}
-	scheduler = ifcqs->ifqs_scheduler;
+	for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+		struct ifreq ifr;
 
-	printf("%s:\n"
-	    "     [ sched: %9s  qlength:  %3d/%3d ]\n",
-	    interface, sched2str(ifcqs->ifqs_scheduler),
-	    ifcqs->ifqs_len, ifcqs->ifqs_maxlen);
-	printf("     [ pkts: %10llu  bytes: %10llu "
-	    " dropped pkts: %6llu bytes: %6llu ]\n",
-	    ifcqs->ifqs_xmitcnt.packets, ifcqs->ifqs_xmitcnt.bytes,
-	    ifcqs->ifqs_dropcnt.packets, ifcqs->ifqs_dropcnt.bytes);
-
-	for (n = 0; n < IFCQ_SC_MAX && scheduler != PKTSCHEDT_NONE; n++) {
-		if (cq >= 0 && cq != n)
+		if (params->interface != NULL &&
+			strcmp(ifa->ifa_name, params->interface) != 0) {
 			continue;
+		}
 
-		ifqr.ifqr_slot = n;
+		if (last_ifname != NULL && strcmp(ifa->ifa_name, last_ifname) == 0) {
+			continue;
+		}
+		last_ifname = ifa->ifa_name;
+
+		bzero(&ifr, sizeof (struct ifreq));
+		strlcpy(ifr.ifr_name, ifa->ifa_name, sizeof (ifr.ifr_name));
+
+		if (ioctl(s, SIOCGIFEFLAGS, (caddr_t)&ifr) != 0) {
+			perror("ioctl(SIOCGIFEFLAGS");
+			continue;
+		}
+
+		if ((ifr.ifr_eflags & IFEF_TXSTART) == 0) {
+			continue;
+		}
+
+		bzero(&ifqr, sizeof (ifqr));
+		strlcpy(ifqr.ifqr_name, ifa->ifa_name, sizeof (ifqr.ifqr_name));
+		ifqr.ifqr_buf = ifcqs;
+		ifqr.ifqr_len = sizeof (*ifcqs);
+
+		ifqr.ifqr_slot = 0;
 		if (ioctl(s, SIOCGIFQUEUESTATS, (char *)&ifqr) < 0) {
-			perror("Warning: ioctl(SIOCGIFQUEUESTATS)");
+			if (errno == ENXIO) {
+				if (params->interface == NULL) {
+					continue;
+				}
+				printf("Queue statistics are not available on %s\n",
+					   ifa->ifa_name);
+			} else {
+				perror("Warning: ioctl(SIOCGIFQUEUESTATS)");
+			}
+			goto done;
+		}
+		scheduler = ifcqs->ifqs_scheduler;
+		if (scheduler == PKTSCHEDT_NONE) {
+			fprintf(stderr, "Invalid scheduler type\n");
+			retval = -1;
 			goto done;
 		}
 
-		update_avg(ifcqs, &qstats[n]);
-
-		switch (scheduler) {
-			case PKTSCHEDT_FQ_CODEL:
-				print_fq_codel_stats(n,
-				    &ifcqs->ifqs_fq_codel_stats,
-				    &qstats[n]);
-				break;
-			case PKTSCHEDT_NONE:
-			default:
-				break;
+		if (params->interface == NULL) {
+			printf("\n");
 		}
+
+		printf("%s:\n"
+			   "     [ sched: %18s  qlength:  %3d/%3d ]\n",
+			   ifa->ifa_name, sched2str(ifcqs->ifqs_scheduler),
+			   ifcqs->ifqs_len, ifcqs->ifqs_maxlen);
+		printf("     [ dequeued pkts: %10llu  bytes: %10llu "
+			   " dropped pkts: %6llu bytes: %6llu ]\n",
+			   ifcqs->ifqs_xmitcnt.packets, ifcqs->ifqs_xmitcnt.bytes,
+			   ifcqs->ifqs_dropcnt.packets, ifcqs->ifqs_dropcnt.bytes);
+
+		for (uint8_t grp = 0; grp < FQ_IF_STATS_MAX_GROUPS; grp++) {
+			ifqr.ifqr_grp_idx = grp;
+			for (n = 0; n < IFCQ_SC_MAX; n++) {
+				if (params->cq >= 0 && params->cq != n){
+					continue;
+				}
+
+				ifqr.ifqr_slot = n;
+				errno = 0;
+				if (ioctl(s, SIOCGIFQUEUESTATS, (char *)&ifqr) < 0) {
+					if (errno == ENXIO && grp > 0 && grp < FQ_IF_STATS_MAX_GROUPS) {
+						// try the next AQM group (qset) if the current is not configured
+						// grp 0 should always exist as the default one
+						break;
+					}
+					perror("Warning: ioctl(SIOCGIFQUEUESTATS)");
+					retval = -1;
+					goto done;
+				}
+
+				switch (scheduler) {
+					case PKTSCHEDT_FQ_CODEL:
+					case PKTSCHEDT_FQ_CODEL_NEW:
+						print_fq_codel_stats(params, n,
+											 &ifcqs->ifqs_fq_codel_stats,
+											 grp);
+						break;
+					case PKTSCHEDT_NONE:
+					default:
+						break;
+				}
+			}
+		}
+
+		fflush(stdout);
 	}
-
-	fflush(stdout);
-
-	if (interval > 0) {
+	if (params->interval > 0) {
 		sigemptyset(&sigset);
 		sigaddset(&sigset, SIGALRM);
 		(void) sigprocmask(SIG_BLOCK, &sigset, &oldsigset);
@@ -1456,23 +1541,25 @@ loop:
 	}
 
 done:
+	freeifaddrs(ifap);
 	free(ifcqs);
 	close(s);
+
+	return retval;
 }
 
 static void
-print_fq_codel_stats(int pri, struct fq_codel_classstats *fqst,
-    struct queue_stats *qs)
+print_fq_codel_stats(struct netstat_parameters *params, int pri, struct fq_codel_classstats *fqst, uint8_t grp)
 {
 	int i = 0;
 
 	if (fqst->fcls_service_class == 0 && fqst->fcls_pri == 0)
 		return;
 	printf("=====================================================\n");
-	printf("     [ pri: %s (%d)\tsrv_cl: 0x%x\tquantum: %d\tdrr_max: %d ]\n",
+	printf("     [ pri: %s (%d)\tsrv_cl: 0x%x\tquantum: %d\tdrr_max: %d\tqset idx: %hu ]\n",
 	    pri2str(fqst->fcls_pri), fqst->fcls_pri,
 	    fqst->fcls_service_class, fqst->fcls_quantum,
-	    fqst->fcls_drr_max);
+	    fqst->fcls_drr_max, grp);
 	printf("     [ queued pkts: %llu\tbytes: %llu ]\n",
 	    fqst->fcls_pkt_cnt, fqst->fcls_byte_cnt);
 	printf("     [ dequeued pkts: %llu\tbytes: %llu ]\n",
@@ -1481,12 +1568,21 @@ print_fq_codel_stats(int pri, struct fq_codel_classstats *fqst,
 	    fqst->fcls_budget, nsec_to_str(fqst->fcls_target_qdelay));
 	printf("update interval:%10s ]\n",
 	    nsec_to_str(fqst->fcls_update_interval));
-	printf("     [ flow control: %u\tfeedback: %u\tstalls: %u\tfailed: %u ]\n",
+	printf("     [ flow control: %u\tfeedback: %u\tstalls: %u\tfailed: %u \toverwhelming: %u ]\n",
 	    fqst->fcls_flow_control, fqst->fcls_flow_feedback,
-	    fqst->fcls_dequeue_stall, fqst->fcls_flow_control_fail);
+	    fqst->fcls_dequeue_stall, fqst->fcls_flow_control_fail, fqst->fcls_overwhelming);
 	printf("     [ drop overflow: %llu\tearly: %llu\tmemfail: %u\tduprexmt:%u ]\n",
 	    fqst->fcls_drop_overflow, fqst->fcls_drop_early,
 	    fqst->fcls_drop_memfailure, fqst->fcls_dup_rexmts);
+#ifdef AQM_CONGESTION_FEEDBACK
+    printf("     [ congestion feedback: %llu\t congestion drops: %llu ]\n",
+        fqst->fcls_congestion_feedback, fqst->fcls_high_delay_drop);
+#endif /* AQM_CONGESTION_FEEDBACK */
+    printf("     [ L4S target qdelay: %10s ]\n", nsec_to_str(fqst->fcls_l4s_target_qdelay));
+    printf("     [ CE marked:%llu\tCE marking failures:%llu\tL4S pkts:%llu   ]\n",
+           fqst->fcls_ce_marked, fqst->fcls_ce_mark_failures, fqst->fcls_l4s_pkts);
+    printf("     [ paced pkts:%llu\tpacemaker needed:%llu ]\n", fqst->fcls_paced_pkts, fqst->fcls_fcl_pacing_needed);
+
 	printf("     [ flows total: %u\tnew: %u\told: %u ]\n",
 	    fqst->fcls_flows_cnt,
 	    fqst->fcls_newflows_cnt, fqst->fcls_oldflows_cnt);
@@ -1496,13 +1592,13 @@ print_fq_codel_stats(int pri, struct fq_codel_classstats *fqst,
 	printf("     [ compressible pkts: %u compressed pkts: %u]\n",
 	    fqst->fcls_pkts_compressible, fqst->fcls_pkts_compressed);
 
-	if (qflag < 2)
+	if (params->qflag < 2)
 		return;
 
 	if (fqst->fcls_flowstats_cnt > 0) {
 		printf("Flowhash\tBytes\tMin qdelay\tFlags\t\n");
 		for (i = 0; i < fqst->fcls_flowstats_cnt; i++) {
-			printf("%u\t%u\t%14s\t",
+			printf("%x\t%u\t%14s\t",
 			    fqst->fcls_flowstats[i].fqst_flowhash,
 			    fqst->fcls_flowstats[i].fqst_bytes,
 			    nsec_to_str(fqst->fcls_flowstats[i].fqst_min_qdelay));
@@ -1524,46 +1620,6 @@ print_fq_codel_stats(int pri, struct fq_codel_classstats *fqst,
 			printf("\n");
 		}
 	}
-}
-
-static void
-update_avg(struct if_ifclassq_stats *ifcqs, struct queue_stats *qs)
-{
-	u_int64_t		 b, p;
-	int			 n;
-
-	n = qs->avgn;
-
-	switch (ifcqs->ifqs_scheduler) {
-	case PKTSCHEDT_FQ_CODEL:
-		b = ifcqs->ifqs_fq_codel_stats.fcls_dequeue_bytes;
-		p = ifcqs->ifqs_fq_codel_stats.fcls_dequeue;
-		break;
-	default:
-		b = 0;
-		p = 0;
-		break;
-	}
-
-	if (n == 0) {
-		qs->prev_bytes = b;
-		qs->prev_packets = p;
-		qs->avgn++;
-		return;
-	}
-
-	if (b >= qs->prev_bytes)
-		qs->avg_bytes = ((qs->avg_bytes * (n - 1)) +
-		    (b - qs->prev_bytes)) / n;
-
-	if (p >= qs->prev_packets)
-		qs->avg_packets = ((qs->avg_packets * (n - 1)) +
-		    (p - qs->prev_packets)) / n;
-
-	qs->prev_bytes = b;
-	qs->prev_packets = p;
-	if (n < AVGN_MAX)
-		qs->avgn++;
 }
 
 #define NSEC_PER_SEC    1000000000      /* nanoseconds per second */
@@ -1607,6 +1663,11 @@ sched2str(unsigned int s)
 	case PKTSCHEDT_FQ_CODEL:
 		c = "FQ_CODEL";
 		break;
+#ifdef PKTSCHEDT_FQ_CODEL_NEW
+    case PKTSCHEDT_FQ_CODEL_NEW:
+        c = "NEW FQ_CODEL";
+        break;
+#endif /* PKTSCHEDT_FQ_CODEL_NEW */
 	default:
 		c = "UNKNOWN";
 		break;
@@ -1657,8 +1718,8 @@ pri2str(unsigned int i)
 	return (c);
 }
 
-void
-rxpollstatpr(void)
+int
+rxpollstatpr(struct netstat_parameters *params)
 {
 	struct ifmibdata_supplemental ifmsupp;
 	size_t miblen = sizeof (ifmsupp);
@@ -1668,84 +1729,131 @@ rxpollstatpr(void)
 	sigset_t sigset, oldsigset;
 	unsigned int ifindex;
 	int name[6];
+	struct ifaddrs *ifap = NULL, *ifa;
+	const char *last_ifname = NULL;
+	int s = -1;
+	int retval = 0;
 
-	ifindex = if_nametoindex(interface);
-	if (ifindex == 0) {
-		fprintf(stderr, "Invalid interface name\n");
-		return;
+	if ((s = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
+		perror("Warning: socket(AF_INET)");
+		retval = -1;
+		goto done;
 	}
-
-	bzero(&ifmsupp, sizeof (struct ifmibdata_supplemental));
+	if (getifaddrs(&ifap) != 0) {
+		perror("getifaddrs");
+		retval = -1;
+		goto done;
+    }
 
 loop:
-	if (interval > 0) {
+	if (params->interval > 0) {
 		/* create a timer that fires repeatedly every interval seconds */
-		timer_interval.it_value.tv_sec = interval;
+		timer_interval.it_value.tv_sec = params->interval;
 		timer_interval.it_value.tv_usec = 0;
-		timer_interval.it_interval.tv_sec = interval;
+		timer_interval.it_interval.tv_sec = params->interval;
 		timer_interval.it_interval.tv_usec = 0;
 		(void) signal(SIGALRM, catchalarm);
 		signalled = NO;
 		(void) setitimer(ITIMER_REAL, &timer_interval, NULL);
 	}
 
-	/* Common OID prefix */
-	name[0] = CTL_NET;
-	name[1] = PF_LINK;
-	name[2] = NETLINK_GENERIC;
-	name[3] = IFMIB_IFDATA;
-	name[4] = ifindex;
-	name[5] = IFDATA_SUPPLEMENTAL;
-	if (sysctl(name, 6, &ifmsupp, &miblen, NULL, 0) == -1)
-		err(1, "sysctl IFDATA_SUPPLEMENTAL");
+	for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+		struct ifreq ifr;
 
-	sp = &ifmsupp.ifmd_rxpoll_stats;
+		if (params->interface != NULL &&
+			strcmp(ifa->ifa_name, params->interface) != 0) {
+			continue;
+		}
 
-	printf("%-4s [ poll on requests:  %15u  errors: %27u ]\n",
-	    interface, sp->ifi_poll_on_req, sp->ifi_poll_on_err);
-	printf("     [ poll off requests: %15u  errors: %27u ]\n",
-	    sp->ifi_poll_off_req, sp->ifi_poll_off_err);
-	printf("     [ polled packets: %18llu  per poll limit: %19u ]\n",
-	    sp->ifi_poll_packets, sp->ifi_poll_packets_limit);
-	printf("     [ polled bytes: %20llu ]\n", sp->ifi_poll_bytes);
-	printf("     [ poll interval: %14llu nsec ]\n",
-	    sp->ifi_poll_interval_time);
-	printf("     [ sampled packets avg/min/max: %12u / %12u / %12u ]\n",
-	    sp->ifi_poll_packets_avg, sp->ifi_poll_packets_min,
-	    sp->ifi_poll_packets_max);
-	printf("     [ sampled bytes avg/min/max:   %12u / %12u / %12u ]\n",
-	    sp->ifi_poll_bytes_avg, sp->ifi_poll_bytes_min,
-	    sp->ifi_poll_bytes_max);
-	printf("     [ sampled wakeups avg:         %12u ]\n",
-	    sp->ifi_poll_wakeups_avg);
-	printf("     [ packets lowat/hiwat threshold: %10u / %10u ]\n",
-	    sp->ifi_poll_packets_lowat, sp->ifi_poll_packets_hiwat);
-	printf("     [ bytes lowat/hiwat threshold:   %10u / %10u ]\n",
-	    sp->ifi_poll_bytes_lowat, sp->ifi_poll_bytes_hiwat);
-	printf("     [ wakeups lowat/hiwat threshold: %10u / %10u ]\n",
-	    sp->ifi_poll_wakeups_lowat, sp->ifi_poll_wakeups_hiwat);
+		if (last_ifname != NULL && strcmp(ifa->ifa_name, last_ifname) == 0) {
+			continue;
+		}
+		last_ifname = ifa->ifa_name;
 
-	np = &ifmsupp.ifmd_netif_stats;
-	printf("     [ mit mode: %24U  cfg idx: %26u ]\n",
-	    np->ifn_rx_mit_mode, np->ifn_rx_mit_cfg_idx);
-	printf("     [ cfg packets lo/hi threshold: %12u / %12u ]\n",
-	    np->ifn_rx_mit_cfg_packets_lowat, np->ifn_rx_mit_cfg_packets_hiwat);
-	printf("     [ cfg bytes lo/hi threshold:   %12u / %12u ]\n",
-	    np->ifn_rx_mit_cfg_bytes_lowat, np->ifn_rx_mit_cfg_bytes_hiwat);
-	printf("     [ cfg interval: %15u nsec ]\n",
-	    np->ifn_rx_mit_cfg_interval);
-	printf("     [ mit interval: %15llu nsec ]\n",
-	    np->ifn_rx_mit_interval);
-	printf("     [ mit packets avg/min/max:    %12u / %12u / %12u ]\n",
-	    np->ifn_rx_mit_packets_avg, np->ifn_rx_mit_packets_min,
-	    np->ifn_rx_mit_packets_max);
-	printf("     [ mit bytes avg/min/max:      %12u / %12u / %12u ]\n",
-	    np->ifn_rx_mit_bytes_avg, np->ifn_rx_mit_bytes_min,
-	    np->ifn_rx_mit_bytes_max);
+		bzero(&ifr, sizeof (struct ifreq));
+		strlcpy(ifr.ifr_name, ifa->ifa_name, sizeof (ifr.ifr_name));
 
-	fflush(stdout);
+		if (ioctl(s, SIOCGIFEFLAGS, (caddr_t)&ifr) != 0) {
+			perror("ioctl(SIOCGIFEFLAGS");
+			retval = -1;
+			goto done;
+		}
 
-	if (interval > 0) {
+		if ((ifr.ifr_eflags & IFEF_RXPOLL) == 0) {
+			continue;
+		}
+
+		ifindex = if_nametoindex(ifa->ifa_name);
+		if (ifindex == 0) {
+			fprintf(stderr, "Invalid interface name\n");
+			retval = -1;
+			goto done;
+		}
+
+		bzero(&ifmsupp, sizeof (struct ifmibdata_supplemental));
+
+		/* Common OID prefix */
+		name[0] = CTL_NET;
+		name[1] = PF_LINK;
+		name[2] = NETLINK_GENERIC;
+		name[3] = IFMIB_IFDATA;
+		name[4] = ifindex;
+		name[5] = IFDATA_SUPPLEMENTAL;
+		if (sysctl(name, 6, &ifmsupp, &miblen, NULL, 0) == -1) {
+			perror("sysctl IFDATA_SUPPLEMENTAL");
+			goto done;
+		}
+		sp = &ifmsupp.ifmd_rxpoll_stats;
+
+		if (params->interface == NULL) {
+			printf("\n");
+		}
+
+		printf("%-4s [ poll on requests:  %15u  errors: %27u ]\n",
+			   ifa->ifa_name, sp->ifi_poll_on_req, sp->ifi_poll_on_err);
+		printf("     [ poll off requests: %15u  errors: %27u ]\n",
+			   sp->ifi_poll_off_req, sp->ifi_poll_off_err);
+		printf("     [ polled packets: %18llu  per poll limit: %19u ]\n",
+			   sp->ifi_poll_packets, sp->ifi_poll_packets_limit);
+		printf("     [ polled bytes: %20llu ]\n", sp->ifi_poll_bytes);
+		printf("     [ poll interval: %14llu nsec ]\n",
+			   sp->ifi_poll_interval_time);
+		printf("     [ sampled packets avg/min/max: %12u / %12u / %12u ]\n",
+			   sp->ifi_poll_packets_avg, sp->ifi_poll_packets_min,
+			   sp->ifi_poll_packets_max);
+		printf("     [ sampled bytes avg/min/max:   %12u / %12u / %12u ]\n",
+			   sp->ifi_poll_bytes_avg, sp->ifi_poll_bytes_min,
+			   sp->ifi_poll_bytes_max);
+		printf("     [ sampled wakeups avg:         %12u ]\n",
+			   sp->ifi_poll_wakeups_avg);
+		printf("     [ packets lowat/hiwat threshold: %10u / %10u ]\n",
+			   sp->ifi_poll_packets_lowat, sp->ifi_poll_packets_hiwat);
+		printf("     [ bytes lowat/hiwat threshold:   %10u / %10u ]\n",
+			   sp->ifi_poll_bytes_lowat, sp->ifi_poll_bytes_hiwat);
+		printf("     [ wakeups lowat/hiwat threshold: %10u / %10u ]\n",
+			   sp->ifi_poll_wakeups_lowat, sp->ifi_poll_wakeups_hiwat);
+
+		np = &ifmsupp.ifmd_netif_stats;
+		printf("     [ mit mode: %24U  cfg idx: %26u ]\n",
+			   np->ifn_rx_mit_mode, np->ifn_rx_mit_cfg_idx);
+		printf("     [ cfg packets lo/hi threshold: %12u / %12u ]\n",
+			   np->ifn_rx_mit_cfg_packets_lowat, np->ifn_rx_mit_cfg_packets_hiwat);
+		printf("     [ cfg bytes lo/hi threshold:   %12u / %12u ]\n",
+			   np->ifn_rx_mit_cfg_bytes_lowat, np->ifn_rx_mit_cfg_bytes_hiwat);
+		printf("     [ cfg interval: %15u nsec ]\n",
+			   np->ifn_rx_mit_cfg_interval);
+		printf("     [ mit interval: %15llu nsec ]\n",
+			   np->ifn_rx_mit_interval);
+		printf("     [ mit packets avg/min/max:    %12u / %12u / %12u ]\n",
+			   np->ifn_rx_mit_packets_avg, np->ifn_rx_mit_packets_min,
+			   np->ifn_rx_mit_packets_max);
+		printf("     [ mit bytes avg/min/max:      %12u / %12u / %12u ]\n",
+			   np->ifn_rx_mit_bytes_avg, np->ifn_rx_mit_bytes_min,
+			   np->ifn_rx_mit_bytes_max);
+
+		fflush(stdout);
+	}
+	if (params->interval > 0) {
 		sigemptyset(&sigset);
 		sigaddset(&sigset, SIGALRM);
 		(void) sigprocmask(SIG_BLOCK, &sigset, &oldsigset);
@@ -1758,10 +1866,15 @@ loop:
 		signalled = NO;
 		goto loop;
 	}
+done:
+	freeifaddrs(ifap);
+	close(s);
+
+	return retval;
 }
 
 static int
-create_control_socket(const char *control_name)
+create_control_socket(struct netstat_parameters *params, const char *control_name)
 {
 	struct sockaddr_ctl sc;
 	struct ctl_info	ctl;
@@ -2002,7 +2115,7 @@ print_wifi_status(nstat_ifnet_desc_wifi_status *status)
 	((tmp == NSTAT_IFNET_DESC_WIFI_UL_RETXT_LEVEL_HIGH) ? "(high)" : \
 	"(?)")))))
 
-	printf("\nwifi status:\n");
+	printf("wifi status:\n");
 	printf(
 	    "\t%s:\t%d\n"
 	    "\t%s:\t%d\n"
@@ -2071,7 +2184,7 @@ print_cellular_status(nstat_ifnet_desc_cellular_status *status)
 	((tmp_mss == NSTAT_IFNET_DESC_MSS_RECOMMENDED_LOW) ? "(low)" : \
 	"(?)"))))
 
-	printf("\ncellular status:\n");
+	printf("cellular status:\n");
 	printf(
 	    "\t%s:\t%d\n"
 	    "\t%s:\t%d\n"
@@ -2174,10 +2287,11 @@ print_interface_state(struct ifreq *ifr)
 		else
 			printf("\"invalid(%d)\"", avail);
 	}
+    printf("\n");
 }
 
 void
-print_link_status(const char *ifname)
+print_link_status(struct netstat_parameters *params, const char *ifname)
 {
 	unsigned int ifindex;
 	struct itimerval timer_interval;
@@ -2185,61 +2299,93 @@ print_link_status(const char *ifname)
 	struct nstat_ifnet_descriptor ifdesc;
 	nstat_ifnet_add_param ifparam;
 	nstat_src_ref_t	sref = 0;
-	struct ifreq ifr;
-	int ctl_fd;
+	int ctl_fd = -1;
+	struct ifaddrs *ifap = NULL, *ifa;
+	const char *last_ifname = NULL;
+	int s = -1;
 
-	ifindex = if_nametoindex(ifname);
-	if (ifindex == 0) {
-		fprintf(stderr, "Invalid interface name\n");
-		return;
-	}
-
-	if ((ctl_fd = create_control_socket(NET_STAT_CONTROL_NAME)) < 0)
-		return;
-
-	ifparam.ifindex = ifindex;
-	ifparam.threshold = UINT64_MAX;
-	if (add_nstat_src(ctl_fd, &ifparam, &sref))
+	if ((s = socket(AF_INET, SOCK_DGRAM, 0)) < 0) {
+		perror("Warning: socket(AF_INET)");
 		goto done;
+	}
+	if (getifaddrs(&ifap) != 0) {
+		perror("getifaddrs");
+		goto done;
+    }
 loop:
-	if (interval > 0) {
+	if (params->interval > 0) {
 		/* create a timer that fires repeatedly every interval
 		 * seconds */
-		timer_interval.it_value.tv_sec = interval;
+		timer_interval.it_value.tv_sec = params->interval;
 		timer_interval.it_value.tv_usec = 0;
-		timer_interval.it_interval.tv_sec = interval;
+		timer_interval.it_interval.tv_sec = params->interval;
 		timer_interval.it_interval.tv_usec = 0;
 		(void) signal(SIGALRM, catchalarm);
 		signalled = NO;
 		(void) setitimer(ITIMER_REAL, &timer_interval, NULL);
 	}
+	for (ifa = ifap; ifa; ifa = ifa->ifa_next) {
+		struct ifreq ifr;
 
-	/* get interface state */
-	if (get_interface_state(ctl_fd, ifname, &ifr))
-		goto done;
+		if (ifname != NULL &&
+			strcmp(ifa->ifa_name, ifname) != 0) {
+			continue;
+		}
 
-	/* get ntstat interface description */
-	if (get_src_decsription(ctl_fd, sref, &ifdesc))
-		goto done;
+		if (last_ifname != NULL && strcmp(ifa->ifa_name, last_ifname) == 0) {
+			continue;
+		}
+		last_ifname = ifa->ifa_name;
 
-	/* print time */
-	printf("\n%s: ", ifname);
-	print_time();
+		ifindex = if_nametoindex(last_ifname);
+		if (ifindex == 0) {
+			fprintf(stderr, "Invalid interface name\n");
+			return;
+		}
 
-	/* print interface state */
-	print_interface_state(&ifr);
+		if ((ctl_fd = create_control_socket(params, NET_STAT_CONTROL_NAME)) < 0) {
+			perror("create_control_socket");
+			goto done;
+		}
 
-	/* print ntsat interface link status */
-	if (ifdesc.link_status.link_status_type ==
-	    NSTAT_IFNET_DESC_LINK_STATUS_TYPE_CELLULAR)
-		print_cellular_status(&ifdesc.link_status.u.cellular);
-	else if (ifdesc.link_status.link_status_type ==
-		 NSTAT_IFNET_DESC_LINK_STATUS_TYPE_WIFI)
-		print_wifi_status(&ifdesc.link_status.u.wifi);
+		bzero(&ifparam, sizeof(nstat_ifnet_add_param));
+		ifparam.ifindex = ifindex;
+		ifparam.threshold = UINT64_MAX;
+		if (add_nstat_src(ctl_fd, &ifparam, &sref))
+			goto done;
 
-	fflush(stdout);
+		/* get interface state */
+		if (get_interface_state(ctl_fd, last_ifname, &ifr))
+			goto done;
 
-	if (interval > 0) {
+		/* get ntstat interface description */
+		if (get_src_decsription(ctl_fd, sref, &ifdesc))
+			goto done;
+
+		/* print time */
+		printf("\n%s: ", last_ifname);
+		print_time();
+
+		/* print interface state */
+		print_interface_state(&ifr);
+
+		/* print ntsat interface link status */
+		if (ifdesc.link_status.link_status_type ==
+			NSTAT_IFNET_DESC_LINK_STATUS_TYPE_CELLULAR)
+			print_cellular_status(&ifdesc.link_status.u.cellular);
+		else if (ifdesc.link_status.link_status_type ==
+				 NSTAT_IFNET_DESC_LINK_STATUS_TYPE_WIFI)
+			print_wifi_status(&ifdesc.link_status.u.wifi);
+
+		fflush(stdout);
+		if (sref) {
+			rem_nstat_src(ctl_fd, sref);
+			sref = 0;
+		}
+		close(ctl_fd);
+		ctl_fd = -1;
+	}
+	if (params->interval > 0) {
 		sigemptyset(&sigset);
 		sigaddset(&sigset, SIGALRM);
 		(void) sigprocmask(SIG_BLOCK, &sigset, &oldsigset);
@@ -2256,4 +2402,6 @@ done:
 	if (sref)
 		rem_nstat_src(ctl_fd, sref);
 	close(ctl_fd);
+	freeifaddrs(ifap);
+	close(s);
 }

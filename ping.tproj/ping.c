@@ -116,6 +116,8 @@ __unused static const char copyright[] =
 #include <ifaddrs.h>
 #include <getopt.h>
 
+#include "network_cmds_lib.h"
+
 #define	INADDR_LEN	((int)sizeof(in_addr_t))
 #define	TIMEVAL_LEN	((int)sizeof(struct tv32))
 #define	MASK_LEN	(ICMP_MASKLEN - ICMP_MINLEN)
@@ -147,7 +149,7 @@ int options;
 #define	F_NUMERIC	0x0004
 #define	F_PINGFILLED	0x0008
 #define	F_QUIET		0x0010
-#define	F_RROUTE	0x0020
+/*#define	F_RROUTE	0x0020*/
 #define	F_SO_DEBUG	0x0040
 #define	F_SO_DONTROUTE	0x0080
 #define	F_VERBOSE	0x0100
@@ -171,6 +173,8 @@ int options;
 #define	F_WAITTIME	0x400000
 #define	F_CONNECT	0x800000
 #define F_PRTIME	0x1000000
+#define F_PRID   	0x2000000
+#define F_PRREQ   	0x4000000
 
 /*
  * MAX_DUP_CHK is the number of bits in received table, i.e. the maximum
@@ -234,7 +238,6 @@ volatile sig_atomic_t finish_up;  /* nonzero if we've been told to finish up */
 volatile sig_atomic_t siginfo_p;
 
 static void fill(char *, char *);
-static u_short in_cksum(u_short *, int);
 static void check_status(void);
 static void finish(void) __dead2;
 static void pinger(void);
@@ -260,10 +263,14 @@ static int longopt_flag = 0;
 
 #define	LOF_CONNECT	0x01
 #define	LOF_PRTIME	0x02
+#define	LOF_PRID	0x04
+#define	LOF_PRREQ	0x08
 
 static const struct option longopts[] = {
 	{ "apple-connect", no_argument, &longopt_flag, LOF_CONNECT },
 	{ "apple-time", no_argument, &longopt_flag, LOF_PRTIME },
+	{ "apple-print-id", no_argument, &longopt_flag, LOF_PRID },
+	{ "apple-print-request", no_argument, &longopt_flag, LOF_PRREQ },
 	{ NULL, 0, NULL, 0 }
 };
 
@@ -291,9 +298,6 @@ main(int argc, char *const *argv)
 	    tos, ttl;
 	char ctrl[CMSG_SPACE(sizeof(struct timeval)) + CMSG_SPACE(sizeof(int))];
 	char hnamebuf[MAXHOSTNAMELEN], snamebuf[MAXHOSTNAMELEN];
-#ifdef IP_OPTIONS
-	char rspace[MAX_IPOPTLEN];	/* record route space */
-#endif
 	unsigned char loop, mttl;
 
 	payload = source = NULL;
@@ -347,7 +351,9 @@ main(int argc, char *const *argv)
 			npackets = ultmp;
 			break;
 		case 'D':
-			options |= F_HDRINCL;
+			if (uid == 0) {
+				options |= F_HDRINCL;
+			}
 			df = 1;
 			break;
 		case 'd':
@@ -423,7 +429,7 @@ main(int argc, char *const *argv)
 				    optarg);
 			options |= F_INTERVAL;
 			interval = (int)t;
-			if (uid && interval < 100) {
+			if (uid && interval < 2) {
 				errno = EPERM;
 				err(EX_NOPERM, "-i interval too short");
 			}
@@ -521,7 +527,7 @@ main(int argc, char *const *argv)
 			options |= F_QUIET;
 			break;
 		case 'R':
-			options |= F_RROUTE;
+			/* deprecated, no-op */
 			break;
 		case 'r':
 			options |= F_SO_DONTROUTE;
@@ -588,6 +594,12 @@ main(int argc, char *const *argv)
 					options |= F_PRTIME;
 					thiszone = gmt2local(0);
 					break;
+				case LOF_PRID:
+					options |= F_PRID;
+					break;
+				case LOF_PRREQ:
+					options |= F_PRREQ;
+					break;
 				default:
 					break;
 			}
@@ -626,8 +638,6 @@ main(int argc, char *const *argv)
 		break;
 	}
 	icmp_len = sizeof(struct ip) + ICMP_MINLEN + phdr_len;
-	if (options & F_RROUTE)
-		icmp_len += MAX_IPOPTLEN;
 	maxpayload = IP_MAXPACKET - icmp_len;
 	if (datalen > maxpayload)
 		errx(EX_USAGE, "packet size too large: %d > %d", datalen,
@@ -656,6 +666,7 @@ main(int argc, char *const *argv)
 			    sizeof(sock_in.sin_addr));
 			(void)strlcpy(snamebuf, hp->h_name,
 			    sizeof(snamebuf));
+			clean_non_printable(snamebuf, strlen(snamebuf));
 			shostname = snamebuf;
 		}
 		if (bind(s, (struct sockaddr *)&sock_in, sizeof sock_in) == -1)
@@ -682,6 +693,7 @@ main(int argc, char *const *argv)
 			errx(1, "gethostbyname2 returned an illegal address");
 		memcpy(&to->sin_addr, hp->h_addr_list[0], sizeof to->sin_addr);
 		(void)strlcpy(hnamebuf, hp->h_name, sizeof(hnamebuf));
+		clean_non_printable(hnamebuf, strlen(hnamebuf));
 		hostname = hnamebuf;
 	}
 
@@ -817,21 +829,12 @@ main(int argc, char *const *argv)
 		ip->ip_src.s_addr = source ? sock_in.sin_addr.s_addr : INADDR_ANY;
 		ip->ip_dst = to->sin_addr;
         }
-	/* record route option */
-	if (options & F_RROUTE) {
-#ifdef IP_OPTIONS
-		bzero(rspace, sizeof(rspace));
-		rspace[IPOPT_OPTVAL] = IPOPT_RR;
-		rspace[IPOPT_OLEN] = sizeof(rspace) - 1;
-		rspace[IPOPT_OFFSET] = IPOPT_MINOFF;
-		rspace[sizeof(rspace) - 1] = IPOPT_EOL;
-		if (setsockopt(s, IPPROTO_IP, IP_OPTIONS, rspace,
-		    sizeof(rspace)) < 0)
-			err(EX_OSERR, "setsockopt IP_OPTIONS");
-#else
-		errx(EX_UNAVAILABLE,
-		    "record route not available in this implementation");
-#endif /* IP_OPTIONS */
+
+	if (df && uid != 0) {
+		if (setsockopt(s, IPPROTO_IP, IP_DONTFRAG, &df,
+		    sizeof(df)) < 0) {
+			err(EX_OSERR, "setsockopt IP_DONTFRAG");
+		}
 	}
 
 	if (options & F_TTL) {
@@ -1090,6 +1093,9 @@ main(int argc, char *const *argv)
 				if (options & F_MISSED)
 					(void)write(STDOUT_FILENO, &BBELL, 1);
 				if (!(options & F_QUIET)) {
+					if (options & F_PRTIME) {
+						pr_currenttime();
+					}
 					printf("Request timeout for icmp_seq %u\n",
 					       (uint16_t)(ntransmitted - 2));
 					if (!(options & F_FLOOD))
@@ -1136,7 +1142,7 @@ pinger(void)
 	struct timeval now;
 	struct tv32 tv32;
 	struct ip *ip;
-	struct icmp *icp;
+	volatile struct icmp *icp;
 	int cc, i;
 	u_char *packet;
 
@@ -1154,7 +1160,7 @@ pinger(void)
 		timing = 1;
 	else
 		timing = 0;
-	
+
 	if ((options & F_TIME) || timing) {
 		(void)gettimeofday(&now, NULL);
 
@@ -1201,7 +1207,7 @@ pinger(void)
 
 		msg.msg_controllen = 0;
 		msg.msg_control = NULL;
-		
+
 		if (traffic_class >= 0) {
 			cm->cmsg_len = CMSG_LEN(sizeof(int));
 			cm->cmsg_level = SOL_SOCKET;
@@ -1228,7 +1234,7 @@ pinger(void)
 		} else {
 		i = sendto(s, (char *)packet, cc, 0, (struct sockaddr *)&whereto,
 			sizeof(whereto));
-	}
+		}
 	}
 	if (i < 0 || i != cc)  {
 		if (i < 0) {
@@ -1241,6 +1247,15 @@ pinger(void)
 			warn("%s: partial write: %d of %d bytes",
 			     hostname, i, cc);
 		}
+	} else if ((options & F_PRREQ) && !(options & F_FLOOD)) {
+			if (options & F_PRTIME)
+				pr_currenttime();
+			(void)printf("%d bytes to %s: icmp_seq=%u", cc,
+			   inet_ntoa(*(struct in_addr *)&whereto.sin_addr.s_addr),
+			   ntohs(icp->icmp_seq));
+			if (options & F_PRID)
+				(void)printf(" icmp_id=%u", icp->icmp_id);
+			printf("\n");
 	}
 	ntransmitted++;
 	sntransmitted++;
@@ -1354,6 +1369,8 @@ pr_pack(char *buf, int cc, struct sockaddr_in *from, struct timeval *tv,
 			(void)printf("%d bytes from %s: icmp_seq=%u", cc,
 			   inet_ntoa(*(struct in_addr *)&from->sin_addr.s_addr),
 			   seq);
+			if (options & F_PRID)
+				(void)printf(" icmp_id=%u", ident);
 			(void)printf(" ttl=%d", ip->ip_ttl);
 			if (timing)
 				(void)printf(" time=%.3f ms", triptime);
@@ -1533,49 +1550,6 @@ pr_pack(char *buf, int cc, struct sockaddr_in *from, struct timeval *tv,
 		(void)putchar('\n');
 		(void)fflush(stdout);
 	}
-}
-
-/*
- * in_cksum --
- *	Checksum routine for Internet Protocol family headers (C Version)
- */
-u_short
-in_cksum(u_short *addr, int len)
-{
-	int nleft, sum;
-	u_short *w;
-	union {
-		u_short	us;
-		u_char	uc[2];
-	} last;
-	u_short answer;
-
-	nleft = len;
-	sum = 0;
-	w = addr;
-
-	/*
-	 * Our algorithm is simple, using a 32 bit accumulator (sum), we add
-	 * sequential 16 bit words to it, and at the end, fold back all the
-	 * carry bits from the top 16 bits into the lower 16 bits.
-	 */
-	while (nleft > 1)  {
-		sum += *w++;
-		nleft -= 2;
-	}
-
-	/* mop up an odd byte, if necessary */
-	if (nleft == 1) {
-		last.uc[0] = *(u_char *)w;
-		last.uc[1] = 0;
-		sum += last.us;
-	}
-
-	/* add back carry outs from top 16 bits to low 16 bits */
-	sum = (sum >> 16) + (sum & 0xffff);	/* add hi 16 to low 16 */
-	sum += (sum >> 16);			/* add carry */
-	answer = ~sum;				/* truncate to 16 bits */
-	return(answer);
 }
 
 /*
@@ -1874,7 +1848,7 @@ pr_addr(struct in_addr ina)
 	    !(hp = gethostbyaddr((char *)&ina, 4, AF_INET)))
 		return inet_ntoa(ina);
 	else
-		(void)snprintf(buf, sizeof(buf), "%s (%s)", hp->h_name,
+		(void)snprintf(buf, sizeof(buf), "%s (%s)", clean_non_printable(hp->h_name, strlen(hp->h_name)),
 		    inet_ntoa(ina));
 	return(buf);
 }
@@ -2128,7 +2102,9 @@ usage(void)
 	(void)fprintf(stderr, "            -b boundif           # bind the socket to the interface\n");
 	(void)fprintf(stderr, "            -k traffic_class     # set traffic class socket option\n");
 	(void)fprintf(stderr, "            -K net_service_type  # set traffic class socket options\n");
-	(void)fprintf(stderr, "            -apple-connect       # call connect(2) in the socket\n");
-	(void)fprintf(stderr, "            -apple-time          # display current time\n");
+	(void)fprintf(stderr, "            --apple-connect      # call connect(2) in the socket\n");
+	(void)fprintf(stderr, "            --apple-time         # display current time\n");
+	(void)fprintf(stderr, "            --apple-print-id     # display echo ID\n");
+	(void)fprintf(stderr, "            --apple-print-req    # display echo request\n");
 	exit(EX_USAGE);
 }

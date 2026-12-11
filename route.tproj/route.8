@@ -47,12 +47,9 @@
 .Ar args
 .Oc
 .Sh DESCRIPTION
-.Nm Route
+.Nm route
 is a utility used to manually manipulate the network
-routing tables.  It normally is not needed, as a
-system routing table management daemon such as
-.Xr routed 8 ,
-should tend to this task.
+routing tables.
 .Pp
 The
 .Nm
@@ -124,7 +121,7 @@ If the
 command is specified,
 .Nm
 will ``flush'' the routing tables of all gateway entries.
-When the address family may is specified by any of the
+When the address family is specified by any of the
 .Fl osi ,
 .Fl xns ,
 .Fl atalk ,
@@ -229,7 +226,7 @@ entries marked with the RTF_IFSCOPE flag.
 .Pp
 The optional modifier
 .Fl link
-specify that all subsequent addresses 
+specifies that all subsequent addresses
 are specified as link-level addresses,
 and the names must be numeric specifications rather than
 symbolic names.
@@ -343,13 +340,47 @@ If this lookup fails,
 .Xr getnetbyname 3
 is then used to interpret the name as that of a network.
 .Pp
-.Nm Route
+.Nm route
 uses a routing socket and the new message types
 .Dv RTM_ADD , RTM_DELETE , RTM_GET ,
 and
 .Dv RTM_CHANGE .
 As such, only the super-user may modify
 the routing tables.
+.Pp
+The
+.Cm monitor
+command accepts optional modifiers to display only the routing messages that match the modifiers.
+.Pp
+The optional modifier
+.Fl ifindex
+takes an interface index or an interface name to limit the display of routing messages
+for that interface.
+.Pp
+Optional modifiers of the
+.Cm monitor
+command may be used to select messages with some specific routing flags like:
+.Fl blackhole
+.Fl cloning
+.Fl gateway
+.Fl host
+.Fl llinfo
+.Fl local
+.Fl reject
+.Fl router
+.Fl static
+.Fl wascloned .
+.Pp
+And the
+.Cm monitor
+command may also be used to print messages for a given type like:
+.Fl add
+.Fl delete
+.Fl newmaddr .
+.Pp
+The modifier may exclude messages that match the modifier by adding the prefix
+.Sy no
+to the modifier name.
 .Sh DIAGNOSTICS
 .Bl -diag
 .It "add [host \&| network ] %s: gateway %s flags %x"
@@ -389,17 +420,32 @@ The next-hop gateway should be reachable through a different route.
 .El
 .Pp
 .Ex -std
+.Sh EXAMPLES
+Add a default IPv4 route through a gateway:
+.Bd -literal -offset indent
+route add default 192.168.1.1
+.Ed
+.Pp
+Add an IPv6 prefix route through a gateway:
+.Bd -literal -offset indent
+route add -inet6 2001:db8::/32 2001:db8::1
+.Ed
+.Pp
+Add an IPv6 prefix route directly to an interface:
+.Bd -literal -offset indent
+route add -inet6 2001:db8:1234::/64 -interface en0
+.Ed
+.Pp
+Delete an IPv6 route:
+.Bd -literal -offset indent
+route delete -inet6 2001:db8:1234::/64
+.Ed
 .Sh SEE ALSO
 .Xr netintro 4 ,
 .Xr route 4 ,
-.Xr arp 8 ,
-.Xr routed 8
+.Xr arp 8
 .Sh HISTORY
 The
 .Nm
 command appeared in
 .Bx 4.2 .
-.Sh BUGS
-The first paragraph may have slightly exaggerated
-.Xr routed 8 Ns 's
-abilities.
