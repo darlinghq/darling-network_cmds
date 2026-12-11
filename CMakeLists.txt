@@ -35,7 +35,7 @@ add_subdirectory(ping.tproj)
 #add_subdirectory(pktmnglr)
 add_subdirectory(rarpd.tproj)
 add_subdirectory(route.tproj)
-add_subdirectory(rtadvd.tproj)
+#add_subdirectory(rtadvd.tproj) # Apple removed the implementation; only run-rtadvd remains
 add_subdirectory(rtsol.tproj)
 #add_subdirectory(spray.tproj) # missing some RPC stuff in libinfo
 add_subdirectory(traceroute.tproj)
