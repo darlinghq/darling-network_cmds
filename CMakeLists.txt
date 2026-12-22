@@ -13,6 +13,8 @@ add_compile_definitions(
 	PRIVATE
 )
 
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/network_cmds_lib)
+
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -nostdinc -fwrapv -fPIC -ggdb")
 
 # the calls that are commented out are because their targets are apparently not present on a real macOS install
