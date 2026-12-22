@@ -390,8 +390,13 @@ run_ndp_command(int argc, char **argv, struct ndp_command_args *args, int cmd_op
 		return 0;
 	}
 	if (args->zflag) {
+#ifdef ICMPV6CTL_ND6_RTILIST
 		rtilist(args);
 		return 0;
+#else
+		/* rtilist() only exists with this xnu sysctl */
+		errx(EX_UNAVAILABLE, "-z is not supported on this system");
+#endif
 	}
 
 	if (argc != 1) {
