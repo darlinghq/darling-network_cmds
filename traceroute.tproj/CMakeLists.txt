@@ -13,6 +13,10 @@ add_darling_executable(traceroute
 	../network_cmds_lib/network_cmds_lib.c
 )
 
+target_link_libraries(traceroute
+	pcap
+)
+
 install(TARGETS traceroute DESTINATION libexec/darling/usr/sbin)
 
 install(FILES traceroute.8 DESTINATION libexec/darling/usr/share/man/man8)
