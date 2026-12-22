@@ -117,6 +117,14 @@ __unused static const char copyright[] =
 #include <getopt.h>
 
 #include "network_cmds_lib.h"
+#include "ping_reply.h"
+
+#ifdef DARLING
+/* an unprivileged ICMP socket is a Linux ping socket, see ping_reply.h */
+#define	HAS_IP_HEADER	(uid == 0)
+#else
+#define	HAS_IP_HEADER	1
+#endif
 
 #define	INADDR_LEN	((int)sizeof(in_addr_t))
 #define	TIMEVAL_LEN	((int)sizeof(struct tv32))
@@ -833,7 +841,7 @@ main(int argc, char *const *argv)
 	if (df && uid != 0) {
 		if (setsockopt(s, IPPROTO_IP, IP_DONTFRAG, &df,
 		    sizeof(df)) < 0) {
-			err(EX_OSERR, "setsockopt IP_DONTFRAG");
+			err(EX_OSERR, "-D: cannot set IP_DONTFRAG");
 		}
 	}
 
@@ -1286,9 +1294,10 @@ pr_pack(char *buf, int cc, struct sockaddr_in *from, struct timeval *tv,
 
 	/* Check the IP header */
 	ip = (struct ip *)buf;
-	hlen = ip->ip_hl << 2;
-	recv_len = cc;
-	if (cc < hlen + ICMP_MINLEN) {
+	hlen = ping_reply_hlen((u_char *)buf, cc, HAS_IP_HEADER);
+	/* send_len counts an IP header, so count the one that was stripped */
+	recv_len = HAS_IP_HEADER ? cc : cc + (int)sizeof(struct ip);
+	if (hlen < 0) {
 		if (options & F_VERBOSE)
 			warn("packet too short (%d bytes) from %s", cc,
 			     inet_ntoa(from->sin_addr));
@@ -1299,7 +1308,7 @@ pr_pack(char *buf, int cc, struct sockaddr_in *from, struct timeval *tv,
 	cc -= hlen;
 	icp = (struct icmp *)(buf + hlen);
 	if (icp->icmp_type == icmp_type_rsp) {
-		if (icp->icmp_id != ident)
+		if (!ping_reply_is_ours(icp->icmp_id, ident, HAS_IP_HEADER))
 			return;			/* 'Twas not our ECHO */
 		++nreceived;
 		triptime = 0.0;
@@ -1370,8 +1379,9 @@ pr_pack(char *buf, int cc, struct sockaddr_in *from, struct timeval *tv,
 			   inet_ntoa(*(struct in_addr *)&from->sin_addr.s_addr),
 			   seq);
 			if (options & F_PRID)
-				(void)printf(" icmp_id=%u", ident);
-			(void)printf(" ttl=%d", ip->ip_ttl);
+				(void)printf(" icmp_id=%u", icp->icmp_id);
+			if (HAS_IP_HEADER)
+				(void)printf(" ttl=%d", ip->ip_ttl);
 			if (timing)
 				(void)printf(" time=%.3f ms", triptime);
 			if (tc != -1) {
