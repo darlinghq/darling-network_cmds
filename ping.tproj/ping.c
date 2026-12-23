@@ -324,10 +324,22 @@ main(int argc, char *const *argv)
 	else
 		s = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
 	sockerrno = errno;
+#ifdef DARLING
+	/* root in Darling may not be root in Linux, and then pings like other users */
+	bool notroot = s < 0 && getuid() == 0;
+	if (notroot) {
+		s = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+		sockerrno = errno;
+	}
+#endif
 
 	if (setuid(getuid()) != 0)
 		err(EX_NOPERM, "setuid() failed");
 	uid = getuid();
+#ifdef DARLING
+	if (notroot)
+		uid = -1;
+#endif
 
 	alarmtimeout = df = preload = tos = 0;
 
