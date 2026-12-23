@@ -127,6 +127,8 @@ int     fflag = 0;		/* don't fork */
     } \
   } \
   os_log_error(OS_LOG_DEFAULT, fmt, ##__VA_ARGS__); \
+  if (fatal) \
+    exit(1); \
 } while (0)
 
 #define debug(fmt, ...) do { \
