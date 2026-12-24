@@ -733,7 +733,7 @@ reinitalize_protocols(struct netstat_parameters *params)
 	for (tpp = protoprotox; *tpp; tpp++) {
 		for (tp = *tpp; tp->pr_name; tp++) {
 			if (tp->pr_reinit != NULL) {
-				tp->pr_reinit(params, tp->pr_name, tp->pr_protocol, AF_UNSPEC);
+				tp->pr_reinit(params, tp->pr_protocol, tp->pr_name, AF_UNSPEC);
 			}
 		}
 	}

@@ -76,7 +76,6 @@
 #include <net/ntstat.h>
 #include <net/pktsched/pktsched_fq_codel.h>
 
-#include <skywalk/os_channel.h>
 
 #include <net/pktsched/pktsched.h>
 #include <net/classq/if_classq.h>

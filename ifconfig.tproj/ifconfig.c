@@ -1137,10 +1137,6 @@ netem_parse_args(struct if_netem_params *p, int argc, char *const *argv)
 			argc--, argv++;
 			if (strcmp(*argv, "nlc") == 0) {
 				p->ifnetem_model = IF_NETEM_MODEL_NLC;
-			} else if (strcmp(*argv, "iod") == 0) {
-				p->ifnetem_model = IF_NETEM_MODEL_IOD;
-			} else if (strcmp(*argv, "fpd") == 0) {
-				p->ifnetem_model = IF_NETEM_MODEL_FPD;
 			} else {
 				err(1, "Invalid model '%s'", *argv);
 			}
@@ -1296,12 +1292,6 @@ netem_model_str(if_netem_model_t model)
 	switch (model) {
 		case IF_NETEM_MODEL_NLC:
 			return ("Network link conditioner");
-			break;
-		case IF_NETEM_MODEL_IOD:
-			return ("In-order delivery");
-			break;
-		case IF_NETEM_MODEL_FPD:
-			return ("Fast packet delivery");
 			break;
 		default:
 			return ("unknown");
