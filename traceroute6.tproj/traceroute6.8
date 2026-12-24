@@ -40,7 +40,7 @@
 .Sh SYNOPSIS
 .Nm
 .Bk -words
-.Op Fl dIlnNrvU
+.Op Fl adeEIlnNrTUv
 .Ek
 .Bk -words
 .Op Fl f Ar firsthop
@@ -59,6 +59,9 @@
 .Ek
 .Bk -words
 .Op Fl s Ar src
+.Ek
+.Bk -words
+.Op Fl t Ar tclass
 .Ek
 .Bk -words
 .Op Fl w Ar waittime
@@ -82,10 +85,25 @@ The size of the payload can be specified by giving a length
 (in bytes)
 after the destination host name.
 .Pp
+TCP probes have no payload and the datalen parameter is ignored for TCP.
+.Pp
 Other options are:
 .Bl -tag -width Ds
+.It Fl a
+Turn on AS# lookups for each hop encountered.
+.It Fl A Ar as_server
+Turn on AS# lookups and use the given server instead of the default.
 .It Fl d
 Debug mode.
+.It Fl e
+Firewall evasion mode.
+Use fixed destination ports for UDP and TCP probes.
+The destination port does NOT increment with each packet sent.
+.It Fl E
+Detect ECN bleaching.
+Set the
+.Em IPTOS_ECN_ECT1
+bit and report if that value has been bleached or mangled.
 .It Fl f Ar firsthop
 Specify how many hops to skip in trace.
 .It Fl g Ar gateway
@@ -131,13 +149,22 @@ that has no route through it
 .It Fl s Ar src
 .Ar Src
 specifies the source IPv6 address to be used.
+.It Fl t Ar tclass
+.Ar tclass
+specifies the
+.Em traffic class
+used when sending probe packets.
+The value must be a decimal integer in the range 0 to 255.
+The default is 0.
+.It Fl T
+Use TCP segments for the probes.
 .It Fl U
 Use UDP datagrams for the probes.
 This is the default.
 .It Fl v
 Be verbose.
 .It Fl w Ar waittime
-Specify the delay time between probes.
+Set the time (in seconds) to wait for a response to a probe (default 5 sec.).
 .El
 .Pp
 This program prints the route to the given destination and the round-trip

@@ -7,6 +7,7 @@ add_compile_definitions(
 
 add_darling_executable(route
 	route.c
+	../network_cmds_lib/network_cmds_lib.c
 )
 
 install(TARGETS route DESTINATION libexec/darling/sbin)

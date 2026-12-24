@@ -1,5 +1,8 @@
 project(network_cmds-netstat)
 
+# netstat stays at network_cmds-606.140.1: the 741.100.2 sources need private
+# xnu networking headers (xbpf_d, xunpcb_n, rtstat_64, os_channel and more)
+# that Darling does not have.
 add_compile_definitions(
 	INET6
 	IPSEC
