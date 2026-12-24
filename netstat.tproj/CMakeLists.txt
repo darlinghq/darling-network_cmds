@@ -1,14 +1,12 @@
 project(network_cmds-netstat)
 
-# netstat stays at network_cmds-606.140.1: the 741.100.2 sources need private
-# xnu networking headers (xbpf_d, xunpcb_n, rtstat_64, os_channel and more)
-# that Darling does not have.
 add_compile_definitions(
 	INET6
 	IPSEC
 )
 
 add_darling_executable(netstat
+	bpf.c
 	data.c
 	if.c
 	inet.c
@@ -24,6 +22,7 @@ add_darling_executable(netstat
 	tp_astring.c
 	unix.c
 	vsock.c
+	../network_cmds_lib/network_cmds_lib.c
 )
 
 install(TARGETS netstat DESTINATION libexec/darling/usr/sbin)

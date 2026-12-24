@@ -58,7 +58,6 @@
  * SUCH DAMAGE.
  */
 
-
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/mbuf.h>
@@ -101,12 +100,11 @@ int nmbtypes = sizeof(mbstat.m_mtypes) / sizeof(short);
 bool seen[256];			/* "have we seen this type yet?" */
 
 mb_stat_t *mb_stat;
-unsigned int njcl, njclbytes;
+unsigned int njclbytes;
 mleak_stat_t *mleak_stat;
 struct mleak_table table;
 
 #define	KERN_IPC_MB_STAT	"kern.ipc.mb_stat"
-#define	KERN_IPC_NJCL		"kern.ipc.njcl"
 #define	KERN_IPC_NJCL_BYTES	"kern.ipc.njclbytes"
 #define	KERN_IPC_MLEAK_TABLE	"kern.ipc.mleak_table"
 #define	KERN_IPC_MLEAK_TOP_TRACE "kern.ipc.mleak_top_trace"
@@ -131,13 +129,14 @@ name          count    count    count    count    count    count\n\
 #define MB_LEAK_SPACING "                    "
 static const char *mbpr_state(int);
 static const char *mbpr_mem(u_int32_t);
-static int mbpr_getdata(void);
+static int mbpr_getdata(struct netstat_parameters *params);
+static void mbpr_tag_stats(void);
 
 /*
  * Print mbuf statistics.
  */
-void
-mbpr(void)
+int
+mbpr(struct netstat_parameters *params)
 {
 	unsigned long totmem = 0, totfree = 0, totmbufs, totused, totreturned = 0;
 	double totpct;
@@ -148,8 +147,9 @@ mbpr(void)
 	struct mbtypes *mp;
 	mb_class_stat_t *cp;
 
-	if (mbpr_getdata() != 0)
-		return;
+	if (mbpr_getdata(params) != 0) {
+		return -1;
+	}
 
 	m_msize = mbstat.m_msize;
 	cp = &mb_stat->mbs_class[0];
@@ -160,14 +160,14 @@ mbpr(void)
 			m_clfree = cp->mbcl_total - cp->mbcl_active;
 		} else if (cp->mbcl_size == mbstat.m_bigmclbytes) {
 			m_bigclfree = cp->mbcl_total - cp->mbcl_active;
-		} else if (njcl > 0 && cp->mbcl_size == njclbytes) {
+		} else if (cp->mbcl_size == njclbytes) {
 			m_16kclfree = cp->mbcl_total - cp->mbcl_active;
 			m_16kclusters = cp->mbcl_total;
 		} else if (cp->mbcl_size == (m_msize + mbstat.m_mclbytes)) {
 			m_mbufclfree = cp->mbcl_total - cp->mbcl_active;
 		} else if (cp->mbcl_size == (m_msize + mbstat.m_bigmclbytes)) {
 			m_mbufbigclfree = cp->mbcl_total - cp->mbcl_active;
-		} else if (njcl > 0 && cp->mbcl_size == (m_msize + njclbytes)) {
+		} else if (cp->mbcl_size == (m_msize + njclbytes)) {
 			m_mbuf16kclfree = cp->mbcl_total - cp->mbcl_active;
 		}
 	}
@@ -186,13 +186,9 @@ mbpr(void)
 		totreturned += cp->mbcl_release_cnt;
 		totfree += (cp->mbcl_mc_cached + cp->mbcl_infree) *
 		    cp->mbcl_size;
-		if (mflag > 1) {
+		if (params->mflag > 1) {
 			if (i == 0)
 				printf(MB_STAT_HDR1);
-
-			if (njcl == 0 &&
-			    cp->mbcl_size > (m_msize + mbstat.m_bigmclbytes))
-				continue;
 
 			printf("%-10s %5u %8u %8u %8u %5s %8u %8u %9s\n",
 			    cp->mbcl_cname, cp->mbcl_size, cp->mbcl_active,
@@ -204,13 +200,9 @@ mbpr(void)
 
 	cp = &mb_stat->mbs_class[0];
 	for (i = 0; i < mb_stat->mbs_cnt; i++, cp++) {
-		if (mflag > 2) {
+		if (params->mflag > 2) {
 			if (i == 0)
 				printf(MB_STAT_HDR2);
-
-			if (njcl == 0 &&
-			    cp->mbcl_size > (m_msize + mbstat.m_bigmclbytes))
-				continue;
 
 			printf("%-10s %8u %8llu %8llu %8u %8u %8llu\n",
 			    cp->mbcl_cname, cp->mbcl_mc_waiter_cnt,
@@ -220,7 +212,7 @@ mbpr(void)
 		}
 	}
 
-	if (mflag > 1)
+	if (params->mflag > 1)
 		printf("\n");
 
 	totmbufs = 0;
@@ -254,11 +246,9 @@ mbpr(void)
 	printf("%u/%u mbuf 4KB clusters in use\n",
 	       (unsigned int)(mbstat.m_bigclusters - m_bigclfree),
 	       (unsigned int)mbstat.m_bigclusters);
-	if (njcl > 0) {
-		printf("%u/%u mbuf %uKB clusters in use\n",
-		    m_16kclusters - m_16kclfree, m_16kclusters,
-		    njclbytes/1024);
-	}
+	printf("%u/%u mbuf %uKB clusters in use\n",
+	    m_16kclusters - m_16kclfree, m_16kclusters,
+	    njclbytes/1024);
 	totused = totmem - totfree;
 	if (totmem == 0)
 		totpct = 0;
@@ -271,11 +261,19 @@ mbpr(void)
 	}
 	printf("%lu KB allocated to network (%.1f%% in use)\n",
 		totmem / 1024, totpct);
-	printf("%lu KB returned to the system\n", totreturned / 1024);
+	if (totreturned > 0) {
+		printf("%lu KB returned to the system\n", totreturned / 1024);
+	}
 
-	printf("%u requests for memory denied\n", (unsigned int)mbstat.m_drops);
-	printf("%u requests for memory delayed\n", (unsigned int)mbstat.m_wait);
-	printf("%u calls to drain routines\n", (unsigned int)mbstat.m_drain);
+	if (mbstat.m_drops > 0) {
+		printf("%u requests for memory denied\n", (unsigned int)mbstat.m_drops);
+	}
+	if (mbstat.m_wait > 0) {
+		printf("%u requests for memory delayed\n", (unsigned int)mbstat.m_wait);
+	}
+	if (mbstat.m_drain > 0) {
+		printf("%u calls to drain routines\n", (unsigned int)mbstat.m_drain);
+	}
 
 	free(mb_stat);
 	mb_stat = NULL;
@@ -331,6 +329,12 @@ mbpr(void)
 		free(mleak_stat);
 		mleak_stat = NULL;
 	}
+
+    if (params->mflag > 2) {
+        mbpr_tag_stats();
+    }
+
+	return 0;
 }
 
 static const char *
@@ -376,7 +380,7 @@ mbpr_mem(u_int32_t bytes)
 }
 
 static int
-mbpr_getdata(void)
+mbpr_getdata(struct netstat_parameters *params)
 {
 	size_t len;
 	int error = -1;
@@ -417,15 +421,10 @@ mbpr_getdata(void)
 	}
 
 	/* mbuf leak detection! */
-	if (mflag > 3) {
+	if (params->mflag > 3) {
 		errno = 0;
 		len = sizeof (table);
-		if (sysctlbyname(KERN_IPC_MLEAK_TABLE, &table, &len, 0, 0) ==
-		    -1 && errno != ENXIO) {
-			(void) fprintf(stderr, "error %d getting %s\n", errno,
-			    KERN_IPC_MLEAK_TABLE);
-			goto done;
-		} else if (errno == ENXIO) {
+		if (sysctlbyname(KERN_IPC_MLEAK_TABLE, &table, &len, 0, 0) == -1) {
 			(void) fprintf(stderr, "mbuf leak detection is not "
 			    "enabled in the kernel.\n");
 			goto skip;
@@ -454,8 +453,6 @@ mbpr_getdata(void)
 	}
 
 skip:
-	len = sizeof (njcl);
-	(void) sysctlbyname(KERN_IPC_NJCL, &njcl, &len, 0, 0);
 	len = sizeof (njclbytes);
 	(void) sysctlbyname(KERN_IPC_NJCL_BYTES, &njclbytes, &len, 0, 0);
 
@@ -474,3 +471,83 @@ done:
 
 	return (error);
 }
+
+#if HAS_M_TAG_STATS
+
+static char *
+str_for_token(char *str, size_t len, u_int16_t token, const char *token_list)
+{
+    char *tofree;
+    char *match = NULL;
+
+    tofree = token_list != NULL ? strdup(token_list) : NULL;
+    if (tofree != NULL) {
+        char *tmp = tofree;
+
+        for (u_int16_t i = 0; i <= token; i++) {
+            if (tmp == NULL) {
+                match = NULL;
+                break;
+            }
+            match = strsep(&tmp, ",");
+        }
+    }
+
+    if (match != NULL) {
+        snprintf(str, len, "%s (%u)", match, token);
+    } else {
+        snprintf(str, len, "%u (%u)", token, token);
+    }
+    free(tofree);
+
+    return str;
+}
+
+void
+mbpr_tag_stats(void)
+{
+    struct m_tag_stats *m_tag_stats;
+    size_t len;
+    size_t count;
+
+    if (sysctlbyname("kern.ipc.mb_tag_stats", NULL, &len, NULL, 0) != 0) {
+        return;
+    }
+
+    count = len / sizeof(struct m_tag_stats);
+
+    m_tag_stats = calloc(count, sizeof(struct m_tag_stats));
+    if (m_tag_stats == NULL) {
+        return;
+    }
+
+    if (sysctlbyname("kern.ipc.mb_tag_stats", m_tag_stats, &len, NULL, 0) != 0) {
+        return;
+    }
+
+    printf("\nmbuf tags:\n");
+
+    printf("%12s %12s %12s %12s %12s\n",
+           "type", "len", "alloc", "failed", "free");
+
+    const char *sep = "--------------------";
+    printf("%16.16s %12.12s %12.12s %12.12s %12.12s\n",
+           sep, sep, sep, sep, sep);
+
+    for (size_t i = 0; i < count; i++) {
+        char str[20];
+
+        printf("%16.16s %12u %12llu %12llu %12llu\n",
+               str_for_token(str, sizeof(str), i, M_TAG_TYPE_NAMES),
+               m_tag_stats[i].mts_len,
+               m_tag_stats[i].mts_alloc_count,
+               m_tag_stats[i].mts_alloc_failed,
+               m_tag_stats[i].mts_free_count);
+    }
+}
+#else
+void
+mbpr_tag_stats(void)
+{
+}
+#endif /* HAS_M_TAG_STATS */

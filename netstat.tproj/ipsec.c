@@ -103,7 +103,9 @@
 #include <netkey/keysock.h>
 #endif
 
+#include <err.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "netstat.h"
@@ -111,6 +113,7 @@
 #if defined(__APPLE__) && !defined(__unused)
 #define __unused
 #endif
+
 /*
  * portability issues:
  * - bsdi[34] uses PLURAL(), not plural().
@@ -122,7 +125,23 @@
 #define LLU	"%llu"
 #define CAST	unsigned long long
 
-#ifdef IPSEC 
+#ifdef IPSEC
+
+#ifdef XSO_KEYPCB
+#include <netkey/keysock_private.h>
+
+#define ROUNDUP64(a) \
+	((a) > 0 ? (1 + (((a) - 1) | (sizeof(uint64_t) - 1))) : sizeof(uint64_t))
+#define ADVANCE64(x, n) (((char *)x) += ROUNDUP64(n))
+
+#define ALL_XGN_KIND_ROUTEPCB (XSO_SOCKET | XSO_RCVBUF | XSO_SNDBUF | XSO_STATS | XSO_KEYPCB)
+
+struct xgen_n {
+	u_int32_t	xgn_len;	/* length of this structure */
+	u_int32_t	xgn_kind;	/* type of structure */
+};
+#endif /* XSO_KEYPCB */
+
 struct val2str {
 	int val;
 	const char *str;
@@ -166,6 +185,9 @@ static struct val2str ipsec_espnames[] = {
 #ifdef SADB_X_EALG_CHACHA20POLY1305
 	{ SADB_X_EALG_CHACHA20POLY1305, "chacha20-poly1305", },
 #endif
+#ifdef SADB_X_EALG_AES_GMAC
+    { SADB_X_EALG_AES_GMAC, "aes-gmac", },
+#endif
 	{ -1, NULL },
 };
 
@@ -188,7 +210,7 @@ static const char *pfkey_msgtypenames[] = {
 static struct ipsecstat pipsecstat;
 static struct ipsecstat ipsecstat;
 
-static void print_ipsecstats (void);
+static void print_ipsecstats (struct netstat_parameters *params);
 static const char *pfkey_msgtype_names (int);
 static void ipsec_hist (const u_quad_t *, const u_quad_t *, size_t,
     const struct val2str *, const char *);
@@ -230,16 +252,16 @@ ipsec_hist(const u_quad_t *hist,
 }
 
 static void
-print_ipsecstats(void)
+print_ipsecstats(struct netstat_parameters *params)
 {
 #define	IPSECDIFF(f) (ipsecstat.f - pipsecstat.f)
-#define	p(f, m) if (IPSECDIFF(f) || sflag <= 1) \
+#define	p(f, m) if (IPSECDIFF(f) || params->sflag <= 1) \
     printf(m, (CAST)IPSECDIFF(f), plural(IPSECDIFF(f)))
 #define hist(f, n, t) \
     ipsec_hist(ipsecstat.f, pipsecstat.f, \
         sizeof(ipsecstat.f)/sizeof(ipsecstat.f[0]), (n), (t));
 
-    if (interval && vflag > 0)
+    if (params->interval && params->vflag > 0)
         print_time();
 
 	p(in_success, "\t" LLU " inbound packet%s processed successfully\n");
@@ -251,8 +273,10 @@ print_ipsecstats(void)
 	p(in_badspi, "\t" LLU " inbound packet%s failed getting SPI\n");
 	p(in_ahreplay, "\t" LLU " inbound packet%s failed on AH replay check\n");
 	p(in_espreplay, "\t" LLU " inbound packet%s failed on ESP replay check\n");
-	p(in_ahauthsucc, "\t" LLU " inbound packet%s considered authentic\n");
-	p(in_ahauthfail, "\t" LLU " inbound packet%s failed on authentication\n");
+	p(in_ahauthsucc, "\t" LLU " inbound packet%s considered authentic by AH\n");
+	p(in_ahauthfail, "\t" LLU " inbound packet%s failed on AH authentication\n");
+	p(in_espauthsucc, "\t" LLU " inbound packet%s considered authentic by ESP\n");
+	p(in_espauthfail, "\t" LLU " inbound packet%s failed on ESP authentication\n");
 	hist(in_ahhist, ipsec_ahnames, "AH input");
 	hist(in_esphist, ipsec_espnames, "ESP input");
 	hist(in_comphist, ipsec_compnames, "IPComp input");
@@ -272,26 +296,28 @@ print_ipsecstats(void)
 #undef hist
 }
 
-void
-ipsec_stats(uint32_t off __unused, char *name, int af __unused)
+int
+ipsec_stats(struct netstat_parameters *params, uint32_t off __unused, char *name, int af __unused)
 {
 	size_t len;
 	
 	len = sizeof(struct ipsecstat);
 	if (strcmp(name, "ipsec") == 0) {
 		if (sysctlbyname("net.inet.ipsec.stats", &ipsecstat, &len, 0, 0) == -1)
-			return;
+			return 0;
 	} else if (strcmp(name, "ipsec6") == 0) {
 		if (sysctlbyname("net.inet6.ipsec6.stats", &ipsecstat, &len, 0, 0) == -1)
-			return;
+			return 0;
 	} else
-		return;
+		return 0;
 	printf ("%s:\n", name);
 
-	print_ipsecstats();
+	print_ipsecstats(params);
 
-	if (interval > 0)
+	if (params->interval > 0)
 		bcopy(&ipsecstat, &pipsecstat, len);
+
+	return 0;
 }
 
 static const char *
@@ -307,23 +333,25 @@ pfkey_msgtype_names(int x)
 	return buf;
 }
 
-void
-pfkey_stats(uint32_t off __unused, char *name, int af __unused)
+int
+pfkey_stats(struct netstat_parameters *params, uint32_t off __unused, char *name, int af __unused)
 {
 	static struct pfkeystat ppfkeystat;
 	struct pfkeystat pfkeystat;
+	u_int pcbcount;
 	unsigned first, type;
 	size_t len;
 	
 	len = sizeof(struct pfkeystat);
 	if (sysctlbyname("net.key.pfkeystat", &pfkeystat, &len, 0, 0) == -1)
-		return;
-    if (interval && vflag > 0)
+		return -1;
+
+    if (params->interval && params->vflag > 0)
         print_time();
 	printf ("%s:\n", name);
 
 #define	PFKEYDIFF(f) (pfkeystat.f - ppfkeystat.f)
-#define	p(f, m) if (PFKEYDIFF(f) || sflag <= 1) \
+#define	p(f, m) if (PFKEYDIFF(f) || params->sflag <= 1) \
     printf(m, (CAST)PFKEYDIFF(f), plural(PFKEYDIFF(f)))
 
 	/* kernel -> userland */
@@ -374,9 +402,156 @@ pfkey_stats(uint32_t off __unused, char *name, int af __unused)
 	    "\t" LLU " message%s toward registered sockets\n");
 	p(in_nomem, "\t" LLU " message%s with memory allocation failure\n");
 
-	if (interval > 0)
+	if (params->interval > 0)
 		bcopy(&pfkeystat, &ppfkeystat, len);
 #undef PFKEYDIFF
 #undef p
+
+	len = sizeof(pcbcount);
+	if (sysctlbyname("net.key.pcbcount", &pcbcount, &len, 0, 0) == 0) {
+		if (pcbcount != 0 || params->sflag <= 1 ) {
+			printf("\t%u open pfkey socket%s\n", pcbcount, plural(pcbcount));
+		}
+	}
+
+	return 0;
+}
+
+int
+keysockpr(struct netstat_parameters *params, uint32_t proto, char *name, int af)
+{
+	int error = 0;
+
+	printf("Active pfkey sockets\n");
+
+#ifdef XSO_KEYPCB
+	char *buf = NULL, *next;
+	size_t len;
+	struct xrtsockgen *xrg, *oxrg;
+	struct xgen_n *xgn;
+	struct xrtsockpcb *xrp = NULL;
+	struct xsocket_n *so = NULL;
+	struct xsockbuf_n *so_rcv = NULL;
+	struct xsockbuf_n *so_snd = NULL;
+	struct xsockstat_n *so_stat = NULL;
+	const char *mibvar = "net.route.pcblist";
+	int which = 0;
+	int first = 1;
+
+	len = 0;
+	if (sysctlbyname(mibvar, 0, &len, 0, 0) < 0) {
+		warn("sysctl: %s for len", mibvar);
+		return -1;
+	}
+	if ((buf = malloc(len)) == 0) {
+		warn("malloc %lu bytes", (u_long)len);
+		return -1;
+	}
+	if (sysctlbyname(mibvar, buf, &len, 0, 0) < 0) {
+		warn("sysctl: %s for buf len %zd", mibvar, len);
+		free(buf);
+		return -1;
+	}
+
+	oxrg = xrg = (struct xrtsockgen *)buf;
+	xgn = (struct xgen_n*)buf;
+
+	for (next = buf + ROUNDUP64(xgn->xgn_len); next < buf + len; next += ROUNDUP64(xgn->xgn_len)) {
+		xgn = (struct xgen_n*)next;
+
+		if (xgn->xgn_len <= sizeof(struct xgen_n))
+			break;
+		if ((which & xgn->xgn_kind) == 0) {
+			which |= xgn->xgn_kind;
+			switch (xgn->xgn_kind) {
+				case XSO_SOCKET:
+					so = (struct xsocket_n *)xgn;
+					break;
+				case XSO_RCVBUF:
+					so_rcv = (struct xsockbuf_n *)xgn;
+					break;
+				case XSO_SNDBUF:
+					so_snd = (struct xsockbuf_n *)xgn;
+					break;
+				case XSO_STATS:
+					so_stat = (struct xsockstat_n *)xgn;
+					break;
+				case XSO_KEYPCB:
+					xrp = (struct xrtsockpcb *)xgn;
+					break;
+				default:
+					/* It's OK to have some extra bytes at the end */
+					if (which != 0 && params->vflag > 2) {
+						printf("unexpected kind %d which 0x%x\n", xgn->xgn_kind, which);
+					}
+					break;
+			}
+		}
+		if (first) {
+			printf("%-6.6s %-6.6s %-6.6s ",
+				   "Proto", "Recv-Q", "Send-Q");
+			if (params->lflag) {
+				printf("%-40.40s %-40.40s ",
+					   "Local Address", "Foreign Address");
+			} else {
+				printf("%-18.18s %-18.18s ",
+					   "Local Address", "Foreign Address");
+			}
+			print_socket_stats_format(params);
+
+			printf("\n");
+			first = 0;
+		}
+		if (which == ALL_XGN_KIND_ROUTEPCB) {
+			which = 0;
+			char buffer[10];
+
+			if (xrp->xrp_laddr.sa_family == PF_KEY_V2) {
+				snprintf(buffer, sizeof(buffer), "%s", "v2");
+			} else {
+				snprintf(buffer, sizeof(buffer), "%d", xrp->xrp_laddr.sa_family);
+			}
+
+			printf("%-6s %6u %6u ", buffer, so_rcv->sb_cc, so_snd->sb_cc);
+
+#define SIN(x) ((struct sockaddr_in *)(x))
+#define SIN6(x) ((struct sockaddr_in6 *)(x))
+			if (xrp->xrp_laddr.sa_family == AF_INET) {
+				in_addr_print(params, &SIN(&xrp->xrp_laddr)->sin_addr);
+			} else if (xrp->xrp_laddr.sa_family == AF_INET6) {
+				in6_addr_print(params, &SIN6(&xrp->xrp_laddr)->sin6_addr);
+			} else {
+				if (params->lflag) {
+					printf("%-40.40s ",
+						   "");
+				} else {
+					printf("%-18.18s ",
+						   "");
+				}
+			}
+
+			if (xrp->xrp_faddr.sa_family == AF_INET) {
+				in_addr_print(params, &SIN(&xrp->xrp_faddr)->sin_addr);
+			} else if (xrp->xrp_faddr.sa_family == AF_INET6) {
+				in6_addr_print(params, &SIN6(&xrp->xrp_faddr)->sin6_addr);
+			} else {
+				if (params->lflag) {
+					printf("%-40.40s ",
+						   "");
+				} else {
+					printf("%-18.18s ",
+						   "");
+				}
+			}
+#undef SIN
+#undef SIN6
+
+			print_socket_stats_data(params, so, so_rcv, so_snd, so_stat);
+			printf("\n");
+		}
+	}
+	free(buf);
+#endif /* XSO_KEYPCB */
+	return error;
 }
 #endif /*IPSEC*/
