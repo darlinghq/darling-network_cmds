@@ -10,6 +10,11 @@ add_darling_executable(traceroute
 	ifaddrlist.c
 	traceroute.c
 	version.c
+	../network_cmds_lib/network_cmds_lib.c
+)
+
+target_link_libraries(traceroute
+	pcap
 )
 
 install(TARGETS traceroute DESTINATION libexec/darling/usr/sbin)

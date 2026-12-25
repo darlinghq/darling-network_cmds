@@ -6,6 +6,7 @@ add_compile_definitions(
 )
 
 add_darling_executable(netstat
+	bpf.c
 	data.c
 	if.c
 	inet.c
@@ -21,6 +22,7 @@ add_darling_executable(netstat
 	tp_astring.c
 	unix.c
 	vsock.c
+	../network_cmds_lib/network_cmds_lib.c
 )
 
 install(TARGETS netstat DESTINATION libexec/darling/usr/sbin)

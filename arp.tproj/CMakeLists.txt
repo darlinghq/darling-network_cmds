@@ -2,6 +2,7 @@ project(network_cmds-arp)
 
 add_darling_executable(arp
 	arp.c
+	../network_cmds_lib/network_cmds_lib.c
 )
 
 install(TARGETS arp DESTINATION libexec/darling/usr/sbin)
