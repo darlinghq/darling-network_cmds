@@ -1779,6 +1779,7 @@ setlinkqualitymetric(const char *val, int dummy __unused, int s,
 			printf("\n");
 			return;
 		}
+		Perror("ioctl SIOCGIFLINKQUALITYMETRIC");
 	}
 
 	lqm = strtol(val, &endptr, 0);
@@ -1844,6 +1845,7 @@ setlinkcongested(const char *val, int dummy __unused, int s,
 			printf("congested link: %d\n", ifr.ifr_intval);
 			return;
 		}
+		Perror("ioctl SIOCGIFCONGESTEDLINK");
 	}
 
 	ifr.ifr_intval = (int)strtol(val, &endptr, 0);
@@ -1872,6 +1874,7 @@ setlowpowerwake(const char *val, int dummy __unused, int s,
 			printf("low power wake: %d\n", ifr.ifr_intval);
 			return;
 		}
+		Perror("ioctl SIOCGLOWPOWERWAKE");
 	}
 
 	ifr.ifr_intval = (int)strtol(val, &endptr, 0);
@@ -1900,6 +1903,7 @@ setinbandwakepacket(const char *val, int dummy __unused, int s,
 			printf("inband wake packet: %d\n", ifr.ifr_intval);
 			return;
 		}
+		Perror("ioctl SIOCGINBANDWAKEPKT");
 	}
 
 	ifr.ifr_intval = (int)strtol(val, &endptr, 0);
